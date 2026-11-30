@@ -3,6 +3,7 @@
 
 import base64
 import json
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8080
@@ -106,6 +107,18 @@ class Handler(BaseHTTPRequestHandler):
             return b"".join(chunks)
         length = int(self.headers.get("Content-Length", "0") or "0")
         return self.rfile.read(length) if length else b""
+
+    def log_request(self, code="-", size="-"):
+        request_id = (self.headers.get("X-Request-ID") or "").strip()
+        path = self.path.split("?", 1)[0]
+        sys.stderr.write(json.dumps({
+            "log_type": "workload_access",
+            "request_id": request_id,
+            "http_method": self.command,
+            "http_path": path,
+            "http_status": code,
+        }, separators=(",", ":")) + "\n")
+        sys.stderr.flush()
 
     def log_message(self, fmt, *args):
         return

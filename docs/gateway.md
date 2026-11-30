@@ -154,7 +154,9 @@ Callers send `User` (the customer id) and `Token` (the raw JWT, not `Bearer`). T
 | `jti` | a new UUID for that issuance |
 | `kid` | in the JWT header, naming the public key |
 
-`propagate_claims` is `[["sub", "X-Customer"]]`. The gateway writes `sub` into `X-Customer` and replaces a client-supplied value. The CEL check then requires one `User`, one `X-Customer`, and those two equal. `input_headers` lists `User`, `X-Customer`, and `Token`. The first two are what CEL and the ownership check see. `Token` is forwarded so the service can read the `jti` when a customer is revoked. The service reads `X-Customer` for ownership and ignores a customer id in the JSON body. On physical trading, a POST with `User: acme`, a valid acme token, and `X-Customer: globex` was stored with owner `acme`.
+`propagate_claims` is `[["sub", "X-Customer"]]`. The gateway writes `sub` into `X-Customer` and replaces a client-supplied value. The CEL check then requires one `User`, one `X-Customer`, and those two equal. `input_headers` lists `User`, `X-Customer`, `Token`, and `X-Request-ID`. Routes that also accept Entra add `Authorization`. The first two are what CEL and the ownership check see. `Token` is forwarded so the service can read the `jti` when a customer is revoked. `X-Request-ID` is forwarded so the service can log the same id HAProxy minted or preserved. KrakenD drops any header that is not on that list, so without `X-Request-ID` the service would never see it. The service reads `X-Customer` for ownership and ignores a customer id in the JSON body. On physical trading, a POST with `User: acme`, a valid acme token, and `X-Customer: globex` was stored with owner `acme`.
+
+HAProxy sets `X-Request-ID` on every request. Each business service writes one `workload_access` JSON line with that id, the method, the path without the query string, and the status. That line has no client address and no token. The raw client IP is only in the ingress access log. See `docs/adr-api-gateway-security-gdpr-logging.md`.
 
 A missing `Token` is HTTP 401 from KrakenD. A `User` that does not match `sub` fails CEL. KrakenD answers HTTP 500 with body `Error #01: request aborted by evaluator #0`. The service is not called in either case. A time-series token sent to `https://energy-prices.trading.lab.test` is HTTP 401. The gateways do not share a JWKS, and the audiences differ.
 
@@ -264,7 +266,7 @@ Add this object to the `endpoints` array. It is the existing GET block with the 
 {
   "endpoint": "/time-series/{type}/latest",
   "method": "GET",
-  "input_headers": ["User", "X-Customer", "Token"],
+  "input_headers": ["User", "X-Customer", "Token", "X-Request-ID"],
   "output_encoding": "no-op",
   "extra_config": {
     "auth/validator": {

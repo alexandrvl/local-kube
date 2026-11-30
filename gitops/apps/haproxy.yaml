@@ -16,6 +16,9 @@ spec:
     - repoURL: http://gitea.gitea.svc.cluster.local:3000/labadmin/local-kubenrtetes.git
       targetRevision: main
       ref: values
+    - repoURL: http://gitea.gitea.svc.cluster.local:3000/labadmin/local-kubenrtetes.git
+      targetRevision: main
+      path: platform/haproxy/manifests
   destination:
     server: https://kubernetes.default.svc
     namespace: ingress

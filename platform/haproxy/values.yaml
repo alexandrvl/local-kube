@@ -17,5 +17,15 @@ controller:
       memory: 64Mi
     limits:
       memory: 256Mi
+  # Controller 3.4 removed frontend-config-snippet. The Defaults CR below
+  # owns log-format and the correlation id. This annotation selects it.
+  configAnnotations:
+    cr-defaults: ingress/edge-defaults
+    cr-frontend-http: ingress/edge-frontend
+    cr-frontend-https: ingress/edge-frontend
   config:
     ssl-redirect: "false"
+    # Raw framing so the JSON line is the container log line Alloy scrapes.
+    # length above the HAProxy default (1024) so a long path is not cut mid-JSON.
+    syslog-server: "address:stdout, format:raw, facility:daemon, length:8192"
+    dontlognull: "true"

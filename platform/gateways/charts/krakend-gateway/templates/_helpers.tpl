@@ -53,9 +53,9 @@ toPrettyJson so the ConfigMap is valid JSON without hand-written commas.
     {{- $methods = $r.methods -}}
   {{- end -}}
   {{- range $method := $methods -}}
-    {{- $inputHeaders := list "User" "X-Customer" "Token" -}}
+    {{- $inputHeaders := list "User" "X-Customer" "Token" "X-Request-ID" -}}
     {{- if or (eq $authMode "entra") (eq $authMode "dual") -}}
-      {{- $inputHeaders = list "User" "X-Customer" "Token" "Authorization" -}}
+      {{- $inputHeaders = list "User" "X-Customer" "Token" "Authorization" "X-Request-ID" -}}
       {{- $needsBearer = true -}}
     {{- end -}}
     {{- $endpointDict := dict

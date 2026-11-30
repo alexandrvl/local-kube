@@ -1,0 +1,11 @@
+# Controller 3.4 no longer applies frontend-config-snippet. These rules keep a
+# caller-supplied X-Request-ID and mint a UUID otherwise. The log format is a
+# single-quoted HAProxy string: double quotes stay literal, so the line is JSON.
+apiVersion: ingress.v3.haproxy.org/v3
+kind: Defaults
+metadata:
+  name: edge-defaults
+  namespace: ingress
+spec:
+  name: haproxytech
+  log_format: '''{"log_type":"ingress_access","timestamp":"%tr","request_id":"%[var(txn.rid)]","client_ip":"%ci","client_port":%cp,"frontend":"%ft","backend":"%b","server":"%s","http_status":%ST,"bytes_read":%B,"duration_ms":%Ta,"http_method":"%HM","http_path":"%[var(txn.path)]","http_version":"%HV","ssl_version":"%sslv","ssl_cipher":"%sslc"}'''

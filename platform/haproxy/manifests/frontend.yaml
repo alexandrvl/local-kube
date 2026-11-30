@@ -1,0 +1,26 @@
+# http-request rules are applied from a Frontend CR. The Defaults CR does not
+# push its rule list. One object is referenced by both frontends.
+apiVersion: ingress.v3.haproxy.org/v3
+kind: Frontend
+metadata:
+  name: edge-frontend
+  namespace: ingress
+spec:
+  name: edge-frontend
+  mode: http
+  http_request_rule_list:
+    - type: set-var
+      var_scope: txn
+      var_name: rid
+      var_expr: req.fhdr(X-Request-ID)
+      cond: if
+      cond_test: "{ req.fhdr(X-Request-ID) -m found }"
+    - type: set-var-fmt
+      var_scope: txn
+      var_name: rid
+      var_format: "%[uuid()]"
+      cond: if
+      cond_test: "!{ req.fhdr(X-Request-ID) -m found }"
+    - type: set-header
+      hdr_name: X-Request-ID
+      hdr_format: "%[var(txn.rid)]"

@@ -1,5 +1,9 @@
 nodeSelector:
   kubernetes.io/hostname: k3s-agent
+# The Grafana PVC is ReadWriteOnce. A rolling update starts a second pod
+# that cannot chown the volume while the first pod still holds it.
+deploymentStrategy:
+  type: Recreate
 persistence:
   enabled: true
   storageClassName: local-path
@@ -19,11 +23,26 @@ datasources:
         url: http://mimir.observability.svc.cluster.local:9009/prometheus
         access: proxy
         isDefault: true
-      - name: Loki
+      - name: Loki (Workloads)
         uid: loki
         type: loki
         url: http://loki.observability.svc.cluster.local:3100
         access: proxy
+        editable: false
+        jsonData:
+          httpHeaderName1: X-Scope-OrgID
+        secureJsonData:
+          httpHeaderValue1: workloads
+      - name: Loki (Infra & Security)
+        uid: loki-infra
+        type: loki
+        url: http://loki.observability.svc.cluster.local:3100
+        access: proxy
+        editable: false
+        jsonData:
+          httpHeaderName1: X-Scope-OrgID
+        secureJsonData:
+          httpHeaderValue1: infra-security
 sidecar:
   dashboards:
     enabled: true
