@@ -522,18 +522,47 @@ flowchart TD
 
 ### 4.1 Route Parameter Reference
 
-Under `routes:` in `platform/gateways/<team>/values.yaml`, each entry supports:
+A route is one list item under `routes:` in `platform/gateways/<team>/values.yaml`. The `gateway:` block above that list is the shared default. A short route only names the public path, the verb, and who may call it:
 
-| Field | Type | Default | Description |
+```yaml
+gateway:
+  host: physical-trading.trading.lab.test
+  apiId: physical-trading/time-series
+  defaultBackend: http://timeseries:8080
+  entra:
+    defaultRole: TimeSeries.ReadWrite
+
+routes:
+  - endpoint: /time-series/{type}
+    method: GET
+    auth: dual
+```
+
+That entry publishes `GET https://physical-trading.trading.lab.test/time-series/{type}`. KrakenD forwards it to `http://timeseries:8080/time-series/{type}`. `{type}` stays in the path and is filled in by the caller (`/time-series/power`). The token audience is `physical-trading/time-series`. Entra callers must have the role `TimeSeries.ReadWrite`.
+
+Leave a field out to keep the gateway default. Set it on the route only when this path differs from the other routes on the same host.
+
+| Field | Required | If you leave it out | What it controls |
 | :--- | :--- | :--- | :--- |
-| `endpoint` | String | *(Required)* | The external path exposed to clients (e.g. `/time-series/{type}/latest`). |
-| `method` | String | `"GET"` | HTTP method (`GET`, `POST`, `PUT`, `DELETE`, etc.). |
-| `methods` | List | `[]` | List of HTTP methods if the route accepts multiple verbs (e.g. `[GET, POST]`). |
-| `auth` | String | `"dual"` | Authentication mode: `dual`, `token`, `entra`, or `none`. |
-| `backendHost` | String | `gateway.defaultBackend` | Upstream service URL (e.g. `http://timeseries:8080`). |
-| `backendUrl` | String | Value of `endpoint` | Upstream path pattern. Defaults to `endpoint`. |
-| `apiId` | String | `gateway.apiId` | Target API audience identifier (e.g. `physical-trading/time-series`). |
-| `role` | String | `gateway.entra.defaultRole`| Required Entra ID App Role (e.g. `TimeSeries.ReadWrite`). |
+| `endpoint` | Yes | Helm has no path to publish. | Public path on `gateway.host`. Write path parameters as `{name}`. |
+| `method` | No | The route accepts `GET` only. | One HTTP verb for this path. |
+| `methods` | No | Helm uses `method`. | Several verbs for the same path, for example `[GET, POST]`. When this list is present, `method` is ignored. Each verb is a separate KrakenD endpoint with the same auth and backend. |
+| `auth` | No | Callers may use a customer token or an Entra token (`dual`). | Who may call the path. Allowed values are `dual`, `token`, `entra`, and `none`. Any other value fails the Helm render. |
+| `backendHost` | No | Traffic goes to `gateway.defaultBackend`. | Service URL, including scheme and port, such as `http://orders:8080`. Set this when the path is served by a different service than the rest of the gateway. |
+| `backendUrl` | No | The upstream path is the same string as `endpoint`, including `{name}` parameters. | Path on `backendHost` when the public path and the service path differ. |
+| `apiId` | No | Customer tokens must be issued for `gateway.apiId`. | Audience checked on customer tokens. A token for another audience is rejected. Used by `auth: token` and `auth: dual`. Set this when a second API shares the hostname. |
+| `role` | No | Entra tokens must include `gateway.entra.defaultRole`. | App role required on an Entra access token. Used by `auth: entra` and `auth: dual`. Ignored for `auth: token` and `auth: none`. |
+
+`auth` decides the headers the caller sends:
+
+| `auth` | Caller sends | Gateway checks |
+| :--- | :--- | :--- |
+| `dual` | Header `User` with the customer id, plus either header `Token` (platform customer token) or `Authorization: Bearer` (Entra access token). | Customer token: audience is `apiId`, issuer is `https://<gateway.host>`, and `User` equals the token subject. Entra token: issuer is this tenant, and the token's `roles` include `role`. `gateway.entra.appId`, `gateway.entra.tenantId`, and a role are required or Helm fails. |
+| `token` | Header `User` and header `Token` with the platform customer token. | Audience is `apiId`, issuer is `https://<gateway.host>`, and `User` equals the token subject. Entra settings are not required. |
+| `entra` | Header `User` and `Authorization: Bearer` with an Entra access token. | Issuer is this tenant, and `roles` includes `role`. The same Entra settings as `dual` are required. A platform customer token is rejected. |
+| `none` | No token and no `User` header. | Nothing. The path is public. |
+
+Team B and Team C use `auth: token` only, so their values files have no `gateway.entra` block. Adding `auth: dual` or `auth: entra` there requires that block as well as a role.
 
 ---
 
