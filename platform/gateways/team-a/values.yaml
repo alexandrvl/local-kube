@@ -1,0 +1,22 @@
+gateway:
+  name: physical-trading-gateway
+  krakendName: physical-trading
+  host: physical-trading.trading.lab.test
+  apiId: physical-trading/time-series
+  defaultBackend: http://timeseries:8080
+  entra:
+    tenantId: "96018357-a530-41bf-9249-6ef99e0c0e96"
+    appId: "859328fd-204a-49e5-8ff4-0a952b1b4222"
+    defaultRole: TimeSeries.ReadWrite
+
+ingress:
+  name: physical-trading
+  tlsSecretName: physical-trading-tls
+
+routes:
+  - endpoint: /time-series
+    method: POST
+    auth: dual
+  - endpoint: /time-series/{type}
+    method: GET
+    auth: dual

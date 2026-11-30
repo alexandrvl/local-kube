@@ -1,0 +1,18 @@
+gateway:
+  name: energy-prices-gateway
+  krakendName: energy-prices
+  host: energy-prices.trading.lab.test
+  apiId: energy-prices
+  defaultBackend: http://prices:8080
+
+ingress:
+  name: energy-prices
+  tlsSecretName: energy-prices-tls
+
+routes:
+  - endpoint: /prices
+    method: POST
+    auth: token
+  - endpoint: /prices/{market}/{delivery}
+    method: GET
+    auth: token

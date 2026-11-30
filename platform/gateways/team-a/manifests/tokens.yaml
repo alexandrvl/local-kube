@@ -1,0 +1,25 @@
+apiVersion: lab.test/v1
+kind: CustomerToken
+metadata:
+  name: acme-physical-trading-time-series
+  namespace: team-a
+spec:
+  domain: trading
+  api: physical-trading/time-series
+  customer: acme
+  # Short lifetime so the overlap can be observed in one run.
+  # The agreed schedule is ttl 720h and overlap 168h.
+  ttl: 3m
+  overlap: 90s
+---
+apiVersion: lab.test/v1
+kind: CustomerToken
+metadata:
+  name: globex-physical-trading-time-series
+  namespace: team-a
+spec:
+  domain: trading
+  api: physical-trading/time-series
+  customer: globex
+  ttl: 3m
+  overlap: 90s

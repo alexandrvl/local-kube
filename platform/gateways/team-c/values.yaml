@@ -1,0 +1,18 @@
+gateway:
+  name: customers-gateway
+  krakendName: customers
+  host: customers.customer.lab.test
+  apiId: customers
+  defaultBackend: http://customers-api:8080
+
+ingress:
+  name: customers
+  tlsSecretName: customers-tls
+
+routes:
+  - endpoint: /customers
+    method: POST
+    auth: token
+  - endpoint: /customers/{name}
+    method: GET
+    auth: token

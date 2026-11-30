@@ -1,0 +1,23 @@
+apiVersion: lab.test/v1
+kind: CustomerToken
+metadata:
+  name: acme-energy-prices
+  namespace: team-b
+spec:
+  domain: trading
+  api: energy-prices
+  customer: acme
+  ttl: 3m
+  overlap: 90s
+---
+apiVersion: lab.test/v1
+kind: CustomerToken
+metadata:
+  name: globex-energy-prices
+  namespace: team-b
+spec:
+  domain: trading
+  api: energy-prices
+  customer: globex
+  ttl: 3m
+  overlap: 90s

@@ -1,0 +1,19 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: physical-trading-signer
+  namespace: team-a
+spec:
+  secretName: physical-trading-signer
+  commonName: physical-trading-signer
+  duration: 8760h
+  renewBefore: 720h
+  privateKey:
+    algorithm: RSA
+    size: 2048
+    rotationPolicy: Always
+  usages:
+    - digital signature
+  issuerRef:
+    name: platform-ca
+    kind: ClusterIssuer

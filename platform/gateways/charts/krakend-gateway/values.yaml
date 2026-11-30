@@ -1,0 +1,30 @@
+# Defaults for the platform KrakenD chart. Each team overrides this file
+# with platform/gateways/<team>/values.yaml. A route is four to six lines:
+#
+#   routes:
+#     - endpoint: /time-series/{type}/latest
+#       method: GET
+#       auth: dual          # dual | entra | token | none
+#
+# auth token keeps the validator issuer and auth_header_name used by the
+# custom-token gateways. auth entra and auth dual omit issuer and check it
+# in CEL, and copy a raw Token header onto Authorization.
+
+replicaCount: 1
+
+image:
+  repository: docker.io/library/krakend
+  tag: "3.0.5"
+
+# Chart defaults exist so `helm lint` can render. A team values file replaces
+# every gateway field. Do not put entra settings here: Helm merges maps, and
+# a token-only team would inherit them.
+gateway:
+  name: example-gateway
+  host: example.lab.test
+  apiId: example
+  defaultBackend: http://example:8080
+
+ingress: {}
+
+routes: []

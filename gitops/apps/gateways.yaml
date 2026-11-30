@@ -9,12 +9,17 @@ spec:
     repoURL: http://gitea.gitea.svc.cluster.local:3000/labadmin/local-kubenrtetes.git
     targetRevision: main
     path: platform/gateways
+    directory:
+      recurse: false
   destination:
     server: https://kubernetes.default.svc
     namespace: team-a
   syncPolicy:
     automated:
-      prune: true
+      # This Application used to own every team workload. Those objects moved
+      # to the gateway-team-* and team-*-workloads Applications. Prune stays
+      # off so the first sync of that move cannot delete them.
+      prune: false
       selfHeal: true
     syncOptions:
       - CreateNamespace=true

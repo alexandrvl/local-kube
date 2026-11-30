@@ -1,0 +1,23 @@
+apiVersion: lab.test/v1
+kind: CustomerToken
+metadata:
+  name: acme-customers
+  namespace: team-c
+spec:
+  domain: customer
+  api: customers
+  customer: acme
+  ttl: 3m
+  overlap: 90s
+---
+apiVersion: lab.test/v1
+kind: CustomerToken
+metadata:
+  name: globex-customers
+  namespace: team-c
+spec:
+  domain: customer
+  api: customers
+  customer: globex
+  ttl: 3m
+  overlap: 90s

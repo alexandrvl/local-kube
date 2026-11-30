@@ -1,0 +1,19 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: customers-signer
+  namespace: team-c
+spec:
+  secretName: customers-signer
+  commonName: customers-signer
+  duration: 8760h
+  renewBefore: 720h
+  privateKey:
+    algorithm: RSA
+    size: 2048
+    rotationPolicy: Always
+  usages:
+    - digital signature
+  issuerRef:
+    name: platform-ca
+    kind: ClusterIssuer

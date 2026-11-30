@@ -1,0 +1,6 @@
+apiVersion: v2
+name: krakend-gateway
+description: Reusable declarative KrakenD API Gateway with native Token and Entra ID auth
+type: application
+version: 1.0.0
+appVersion: "3.0.5"

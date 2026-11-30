@@ -543,7 +543,7 @@ spec:
 
 ### Phase 3: KrakenD Gateway Deployment (Eliminating JWKS Service)
 
-In `platform/gateways/team-a.yaml`, delete the `Deployment/jwks`, `Service/jwks`, and `CiliumNetworkPolicy/jwks-from-gateway`. Update the KrakenD Deployment to mount both `gateway-jwks` and `entra-id-jwks` directly:
+This step was applied when the gateway manifest was still `platform/gateways/team-a.yaml`. The same mounts are now rendered by `platform/gateways/charts/krakend-gateway`. Delete the `Deployment/jwks`, `Service/jwks`, and `CiliumNetworkPolicy/jwks-from-gateway`. Update the KrakenD Deployment to mount both `gateway-jwks` and `entra-id-jwks` directly:
 
 ```yaml
 apiVersion: apps/v1

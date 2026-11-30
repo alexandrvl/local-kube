@@ -1,0 +1,19 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: energy-prices-signer
+  namespace: team-b
+spec:
+  secretName: energy-prices-signer
+  commonName: energy-prices-signer
+  duration: 8760h
+  renewBefore: 720h
+  privateKey:
+    algorithm: RSA
+    size: 2048
+    rotationPolicy: Always
+  usages:
+    - digital signature
+  issuerRef:
+    name: platform-ca
+    kind: ClusterIssuer

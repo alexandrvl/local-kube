@@ -1,0 +1,39 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "krakend.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+data:
+  jwks.lua: |
+    local function read_keys(path)
+      local f = io.open(path, "r")
+      if not f then
+        return nil
+      end
+      local content = f:read("*a")
+      f:close()
+      if not content or content == "" then
+        return nil
+      end
+      content = content:gsub("%s+", "")
+      local inner = content:match('"keys":%[(.*)%]')
+      if inner and inner:match("%S") then
+        return inner
+      end
+      return nil
+    end
+
+    function merged_jwks()
+      local local_keys = read_keys("/etc/jwks/jwks.json")
+      local entra_keys = read_keys("/etc/entra-jwks/keys.json")
+      if local_keys and entra_keys then
+        return '{"keys":[' .. local_keys .. "," .. entra_keys .. "]}"
+      elseif local_keys then
+        return '{"keys":[' .. local_keys .. "]}"
+      elseif entra_keys then
+        return '{"keys":[' .. entra_keys .. "]}"
+      end
+      return '{"keys":[]}'
+    end
+  krakend.json: |
+{{ include "krakend.config" . | nindent 4 }}
