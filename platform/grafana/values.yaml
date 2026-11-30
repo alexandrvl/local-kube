@@ -23,7 +23,9 @@ datasources:
         url: http://mimir.observability.svc.cluster.local:9009/prometheus
         access: proxy
         isDefault: true
-      - name: Loki (Workloads)
+      # Name stays Loki. Grafana 12 stores the provisioned row by uid and
+      # refuses to insert the same uid again under a new name.
+      - name: Loki
         uid: loki
         type: loki
         url: http://loki.observability.svc.cluster.local:3100

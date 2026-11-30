@@ -340,7 +340,7 @@ alloy:
 
 To enforce confidentiality (GDPR Art. 5(1)(f)), configure Grafana Data Sources to reflect the tenant split:
 
-1. **`Loki (Workloads)`** (`uid: loki`):
+1. **`Loki`** (`uid: loki`, the workloads tenant):
    - URL: `http://loki.observability.svc.cluster.local:3100`
    - Custom HTTP Headers: `X-Scope-OrgID: workloads`
    - Default log datasource for existing dashboards. Mimir stays `isDefault` for the org, because Grafana allows one default datasource.
