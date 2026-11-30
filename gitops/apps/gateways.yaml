@@ -8,9 +8,9 @@ spec:
   source:
     repoURL: http://gitea.gitea.svc.cluster.local:3000/labadmin/local-kubenrtetes.git
     targetRevision: main
+    # Top-level files only. Argo CD does not recurse unless directory.recurse is true,
+    # so the chart and the team folders are not applied as raw manifests.
     path: platform/gateways
-    directory:
-      recurse: false
   destination:
     server: https://kubernetes.default.svc
     namespace: team-a

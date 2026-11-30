@@ -710,7 +710,7 @@ The chart, team values, and Argo CD Applications in this repository follow the l
 
 - `auth: token` keeps `auth_header_name: Token`, `issuer`, and a single `propagate_claims` pair. The sketch's CEL issuer check would turn an issuer mismatch into KrakenD's CEL abort instead of the validator's 401. `auth: entra` and `auth: dual` follow the sketch, including the service-level `Token` to `Authorization` copy. That block is omitted when every route is `token`.
 - `gateway.krakendName` is the `name` field inside `krakend.json` (`physical-trading`, `energy-prices`, `customers`). `gateway.name` remains the Deployment, Service, and ConfigMap name.
-- Non-gateway objects are Applications `team-a-workloads`, `team-b-workloads`, and `team-c-workloads`. Application `gateways` syncs only `platform/gateways/crd.yaml` (`directory.recurse: false`) and does not prune.
+- Non-gateway objects are Applications `team-a-workloads`, `team-b-workloads`, and `team-c-workloads`. Application `gateways` syncs only the top-level file `platform/gateways/crd.yaml`. Argo CD does not recurse into that directory unless `directory.recurse` is set, and setting `recurse: false` does not round-trip through the Application API. The Application does not prune.
 - `.gitea/workflows/gateway-lint.yaml` runs on the lab runner image `docker:27-cli`. It installs Python from Alpine and runs `docker.io/alpine/helm:3.16.4`. It does not use `actions/checkout` or the upstream Helm install script. The job runs on pull requests and on pushes to `main`.
 
 `helm template` output for team-a, team-b, and team-c was compared to the previous ConfigMaps. The `krakend.json` documents match, and `jwks.lua` matches.
