@@ -247,6 +247,8 @@ data:
       per_tenant_override_config: /etc/loki/overrides.yaml
 ```
 
+`loki-data` is a ReadWriteOnce volume. The Deployment uses `strategy: Recreate`. A rolling update starts a second pod on the same volume, the compactor cannot open the filesystem delete store (`failed to init delete store: timeout`), and the new pod never becomes ready.
+
 `Deployment/loki` already mounts ConfigMap `loki-config` at `/etc/loki`, so the `overrides.yaml` key is `/etc/loki/overrides.yaml` without a second volume.
 
 ---
@@ -367,3 +369,18 @@ When implementing this ADR, verify each compliance control empirically:
 | **Credential Redaction** | Send `Authorization: Bearer eyJhbGciOi...` on a failing request | Loki log entry shows `Bearer [REDACTED_JWT]`. Plaintext token string is not present in storage chunks. |
 | **Automated Purge** | Verify compactor logs after retention window (`retention_period: 168h`) | Compactor logs `retention: deleted chunks older than 168h for tenant infra-security`. |
 | **Request Correlation** | Check log trace across HAProxy and downstream backend services | Injected `X-Request-ID` UUID matches across ingress access logs and gateway audit events. |
+
+### Results (2026-11-30)
+
+Checked from the sandbox against `https://physical-trading.trading.lab.test` and Loki in `observability`.
+
+| Requirement | Result |
+| :--- | :--- |
+| **Edge Log Emission** | `edge-1796065719` is JSON `ingress_access`, status 200, path `/.well-known/jwks.json`, client `10.114.66.250`. |
+| **401/403 Edge Capture** | `unauth-1796065719` is `ingress_access` with `http_status` 401 on `POST /time-series`. The same id is in tenant `infra-security`. |
+| **Tenant Routing** | A query with no `X-Scope-OrgID` returns HTTP 401 `no org id`. `infra-security` returns the ingress line. The same line is absent from tenant `workloads`. The redaction pod line is absent from `infra-security`. |
+| **Credential Redaction** | Pod `jwt-redact-check` printed a Bearer JWT. Tenant `workloads` stored `Authorization: Bearer [REDACTED_JWT]`. The signature `redactsig` is not in that line. |
+| **Automated Purge** | `GET /config` shows `auth_enabled`, `retention_enabled`, `delete_request_store`, and `per_tenant_override_config`. A 168h deletion was not waited out, so the compactor has not yet logged a chunk delete. |
+| **Request Correlation** | `corr-1796065719` is the `request_id` on the HAProxy JSON line and on the timeseries `workload_access` line (`POST /time-series`, status 200). The workload line has no client IP. |
+
+Gitea Actions run 32 (`gateway-lint` on `0a764da`) completed successfully. The earlier host-socket Helm lint failure was run 28.
