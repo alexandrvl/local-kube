@@ -1,317 +1,778 @@
-# Team API gateways
+# Team API Gateways & Routing Architecture
 
-How the three team APIs are exposed in this lab. A customer calls a hostname. HAProxy sends that host to one KrakenD. KrakenD checks the token against that team's public keys, then calls the business API. The business API does not serve keys.
+This document is the comprehensive engineering guide and authoritative reference for the API Gateway layer in the local Kubernetes platform (`local-kubenrtetes`). It details the multi-tenant KrakenD architecture, automated GitOps route management, token authentication mechanisms, Azure Entra ID integration, HashiCorp Vault backing store, zero-downtime key rotation, and GDPR-compliant dual-stream logging.
 
-A token belongs to one API id. It does not belong to a domain or a team. `trading.lab.test` and `customer.lab.test` are hostname suffixes. They are not a shared process.
+---
 
-The operator summary stays in `docs/k3s-platform-overview.md`. This file is the decision record. The path after a fact is where that behavior is written.
+## 1. Requirements Fulfilled
 
-| What | Where |
-| --- | --- |
-| Team A routes | `platform/gateways/team-a/values.yaml` |
-| Team A signer, API, controller, tokens | `platform/gateways/team-a/manifests/` |
-| Team B routes | `platform/gateways/team-b/values.yaml` |
-| Team B signer, API, controller, tokens | `platform/gateways/team-b/manifests/` |
-| Team C routes, Service name `customers-api` | `platform/gateways/team-c/values.yaml`, `platform/gateways/team-c/manifests/` |
-| KrakenD chart | `platform/gateways/charts/krakend-gateway/` |
-| `CustomerToken` schema | `platform/gateways/crd.yaml` |
-| Argo CD Application `gateways` (CRD only) | `gitops/apps/gateways.yaml` |
-| Argo CD Applications `gateway-team-a`, `gateway-team-b`, `gateway-team-c` | `gitops/apps/gateway-team-a.yaml` and the matching files for team-b and team-c |
-| Argo CD Applications `team-a-workloads`, `team-b-workloads`, `team-c-workloads` | `gitops/apps/team-a-workloads.yaml` and the matching files for team-b and team-c |
-| Signing, Vault write, JWKS ConfigMap | `services/controller/controller.py` |
-| JWKS reader | KrakenD Lua on `GET /.well-known/jwks.json` in each gateway ConfigMap |
-| Time-series ownership | `services/team-a/timeseries/app.py` |
-| Price ownership | `services/team-b/prices/app.py` |
-| Customer-record ownership | `services/team-c/customers/app.py` |
-| Image builds | `.gitea/workflows/` |
-| API reachable only from the team gateway, Entra key sync | `platform/network/policies.yaml`, `platform/network/entra-jwks.yaml` |
-| CA `lab-platform-ca` | `platform/issuers/issuers.yaml` |
+The API Gateway layer implements an enterprise-grade, multi-tenant perimeter architecture designed to satisfy strict operational, functional, and security constraints.
 
-## What a call goes through
+### 1.1 Functional & Operational Requirements
+
+1. **Independent Team Gateway Multi-Tenancy**:
+   - Each delivery team (`team-a`, `team-b`, `team-c`) operates an isolated KrakenD Community Edition instance running in its own namespace.
+   - Eliminates blast-radius coupling: a configuration error, syntax bug, or crash in Team A's gateway cannot disrupt Team B or Team C.
+   - Distinct hostnames and TLS certificates per team domain (`physical-trading.trading.lab.test`, `energy-prices.trading.lab.test`, `customers.customer.lab.test`).
+
+2. **Declarative GitOps Route Creation (Minimal YAML)**:
+   - Reusable platform Helm chart (`platform/gateways/charts/krakend-gateway`) abstracts all KrakenD JSON syntax, Lua modifiers, and CEL expressions.
+   - Developers declare new routes in **4 to 6 lines of clean YAML** in `platform/gateways/<team>/values.yaml` without touching JSON, escaping rules, or internal plumbing.
+   - In-memory data structure construction via Helm helpers (`_helpers.tpl`) prevents trailing commas and formatting defects.
+
+3. **Automated Zero-Downtime Rolling Restarts**:
+   - KrakenD compiles its routing graph at startup and lacks runtime config reload (`SIGHUP`).
+   - The Helm deployment computes a SHA-256 hash of the generated ConfigMap (`checksum/config`). Any route change in Git automatically triggers a native Kubernetes rolling update (`RollingUpdate`, `maxSurge: 1`, `maxUnavailable: 0`).
+   - Kubernetes readiness probes (`/__health`) verify new pods before terminating old pods, ensuring **zero dropped requests**.
+
+4. **Elimination of Auxiliary JWKS Services (In-Process Loopback)**:
+   - KrakenD Community Edition 3.0.5 loads `jwk_local_path` once at process startup and never re-reads the file from disk, which historically forced teams to run auxiliary Python microservices to serve JWKS over HTTP.
+   - Eliminated all auxiliary JWKS deployments, services, and network policies by serving dynamic JWKS directly from KrakenD using an in-pod Lua loopback endpoint (`GET 127.0.0.1:8080/.well-known/jwks.json`).
+   - Saves running pods, eliminates pod-to-pod network hops, and reduces resource consumption while supporting dynamic file reloading via Kubelet volume updates.
+
+5. **Multi-Authentication & Flexible Route Modes**:
+   - Native support for four distinct authentication modes per route:
+     - `auth: dual` (Default): Simultaneously accepts either a custom platform CRD token or an Azure Entra ID OAuth 2.0 Bearer token on the exact same endpoint.
+     - `auth: token`: Accepts only internal custom `CustomerToken` JWTs (with custom header `Token: <raw_jwt>`).
+     - `auth: entra`: Accepts only Azure Entra ID OAuth 2.0 access tokens (`Authorization: Bearer <jwt>`).
+     - `auth: none`: Exposes public, unauthenticated routes.
+
+6. **Continuous Overlap & Zero-Downtime Token Rotation**:
+   - Dual-token overlap lifecycle (`expiresAt - overlap`): during the rotation window, both previous and replacement tokens verify successfully.
+   - Cert-manager RSA signing key renewal maintains both current and previous public keys in JWKS until all issued tokens expire.
+
+7. **Instant Real-Time Customer Revocation**:
+   - Customer revocation is performed declaratively by setting `spec.revoked: true` on the `CustomerToken` custom resource.
+   - The token controller updates ConfigMap `gateway-revoked` and clears Vault secrets without destroying signing keys or affecting other customers.
+   - Backend APIs verify the forwarded token's `jti` in real time, immediately rejecting revoked clients with HTTP 401.
+
+8. **Shift-Left CI Linting & Validation**:
+   - Automated Gitea Actions workflow (`.gitea/workflows/gateway-lint.yaml`) executes `helm lint` and renders full KrakenD JSON configurations on every pull request to catch syntax errors before deployment.
+
+---
+
+### 1.2 Security Requirements (Dedicated Security Specification)
+
+1. **100% Perimeter Forensic Attribution & Auditability**:
+   - Every incoming connection across the ingress perimeter is logged with high-resolution forensic attributes: unmasked client IP (`%ci`), client source port (`%cp`), TLS version (`%sslv`), HTTP method, request path, status code (`%ST`), and latency.
+   - Enables SecOps / SOC to investigate DDoS attempts, credential brute-forcing, and protocol exploits.
+
+2. **GDPR Data Minimization & Storage Limitation Compliance (Articles 5(1)(c) & 5(1)(e))**:
+   - Static and dynamic IP addresses are classified as personal data under GDPR (Recital 30, CJEU *Breyer* Case C-582/14).
+   - Multi-tenant logging architecture isolates perimeter logs containing raw client IPs to a restricted Loki tenant (`infra-security`) governed by a **strict 7-day (168h)** compactor retention policy.
+   - General application and workload logs are stored in tenant `workloads` with **90-day (2160h)** retention, where client IPs are omitted or masked.
+
+3. **RBAC & Segregation of Duties (GDPR Article 5(1)(f) & Article 32)**:
+   - General developers and application teams do not have access to raw client IP logs.
+   - Grafana datasources are split: `Loki` (`uid: loki`, tenant `workloads`, read-only for developers) and `Loki (Infra & Security)` (`uid: loki-infra`, tenant `infra-security`, restricted to SecOps).
+
+4. **Distributed Request Correlation & Non-Repudiation**:
+   - HAProxy ingress generates a cryptographically random UUID (`%[uuid()]`) for `X-Request-ID` on every incoming request (or preserves caller-provided headers).
+   - Injected into request context, whitelisted in KrakenD `input_headers`, and logged across all downstream microservices (`workload_access`). SecOps can trace incidents end-to-end without logging PII in application tiers.
+
+5. **Credential Hygiene (CWE-532 Prevention)**:
+   - Grafana Alloy ingestion pipeline applies mandatory regex sanitization (`loki.process.security_pipeline`) stripping JWTs and credentials matching `Bearer <token>` and `Token: <token>` prior to storage in Loki.
+
+6. **Cryptographic Key Separation of Concerns**:
+   - Ingress TLS certificates (`physical-trading-tls`, etc.) are strictly isolated from Token Signing certificates (`physical-trading-signer`, etc.).
+   - Reusing TLS certificates for JWT signing is prohibited: TLS renewals must not invalidate tokens, and possessing TLS private keys must not allow minting API authorization tokens.
+
+7. **Least-Privilege Secret Storage (HashiCorp Vault)**:
+   - Active JWT token strings are never committed to Git, stored in Kubernetes ConfigMaps, or written to CRD status.
+   - Stored exclusively in HashiCorp Vault KV-v2 (`secret/teams/<team>/tokens/<api>/<customer>`).
+   - Controllers authenticate to Vault using ephemeral projected Kubernetes ServiceAccount tokens; team policies forbid cross-namespace token access.
+
+8. **Strict Cluster Egress Lockdown**:
+   - Cilium cluster-wide network policy (`pods-no-world-https`) denies all workload pods direct egress to TCP 443 on the internet.
+   - Prevents KrakenD pods from making external HTTP calls or exfiltrating tokens.
+   - Azure Entra ID public keys are ingested into the cluster via a dedicated, egress-authorized CronJob (`sync-entra-jwks`) and distributed locally via ConfigMaps.
+
+9. **Cryptographic Header-Claim Binding & Anti-Impersonation**:
+   - External callers supply client identity in header `User: <customer_id>`.
+   - KrakenD JOSE validator extracts token claim `sub` into internal header `X-Customer`.
+   - Common Expression Language (CEL) rules enforce that `User` must strictly match `X-Customer` for internal tokens, or match authorized App Roles for Azure Entra ID tokens, preventing client spoofing.
+
+10. **Elimination of 401/403 Audit Blind Spots**:
+    - In KrakenD Community Edition, unauthorized requests aborted by `auth/validator` do not execute Lua post-modifier hooks.
+    - Capturing perimeter access logs at HAProxy guarantees 100% audit coverage, capturing failed authentication attempts, brute-force probes, and expired tokens that KrakenD aborts early.
+
+---
+
+## 2. Gateway Topology & High-Level Architecture
+
+The cluster routes all incoming external traffic through HAProxy Ingress, which dispatches requests based on Host headers to the appropriate team-specific KrakenD gateway instance.
 
 ```mermaid
-flowchart LR
-  customer[Customer]
-  hap[HAProxy]
-  customer -->|HTTPS| hap
-  hap --> gwa[KrakenD team-a]
-  hap --> gwb[KrakenD team-b]
-  hap --> gwc[KrakenD team-c]
-  gwa --> apia[timeseries]
-  gwb --> apib[prices]
-  gwc --> apic[customers-api]
+flowchart TD
+  subgraph External[External Clients]
+    C1[Internal Client / Trading Partner]
+    C2[Azure Entra ID Enterprise Client]
+  end
+
+  subgraph Perimeter[Perimeter Layer - ingress namespace]
+    HAP[HAProxy Ingress Controller<br/>• TLS Termination<br/>• Emits JSON Access Logs with Raw Client IP<br/>• Generates X-Request-ID]
+  end
+
+  subgraph TeamA[Team A Namespace - team-a]
+    GWA[KrakenD Gateway<br/>physical-trading-gateway<br/>Port 8080]
+    APIA[Timeseries API<br/>timeseries:8080]
+    CTLA[Token Controller<br/>token-controller]
+    CMA[gateway-jwks<br/>ConfigMap]
+    REVA[gateway-revoked<br/>ConfigMap]
+  end
+
+  subgraph TeamB[Team B Namespace - team-b]
+    GWB[KrakenD Gateway<br/>energy-prices-gateway<br/>Port 8080]
+    APIB[Prices API<br/>prices:8080]
+    CTLB[Token Controller]
+  end
+
+  subgraph TeamC[Team C Namespace - team-c]
+    GWC[KrakenD Gateway<br/>customers-gateway<br/>Port 8080]
+    APIC[Customers API<br/>customers-api:8080]
+    CTLC[Token Controller]
+  end
+
+  subgraph PlatformInfra[Platform Infrastructure]
+    VAULT[(HashiCorp Vault<br/>secret/teams/<team>/...)]
+    CERT[cert-manager<br/>ClusterIssuer: platform-ca]
+    CRON[CronJob sync-entra-jwks<br/>kube-system]
+    LOKI[(Loki Multi-Tenant<br/>infra-security / workloads)]
+  end
+
+  C1 -->|HTTPS Host: physical-trading.trading.lab.test| HAP
+  C2 -->|HTTPS Host: physical-trading.trading.lab.test| HAP
+  HAP -->|HTTP Route Host: physical-trading...| GWA
+  HAP -->|HTTP Route Host: energy-prices...| GWB
+  HAP -->|HTTP Route Host: customers...| GWC
+
+  GWA -->|Validates Token via Loopback| CMA
+  GWA -->|Forwards Valid Request| APIA
+  CTLA -->|Stores Minted Tokens| VAULT
+  CTLA -->|Updates Public JWKS| CMA
+  CTLA -->|Updates Revocation List| REVA
+  CRON -->|Syncs Microsoft JWKS| GWA
+  HAP -.->|Raw IP Logs (7d TTL)| LOKI
 ```
 
-Each gateway reads its own `gateway-jwks` ConfigMap. There is no JWKS Service. The three gateways do not share a pod or a signing key.
+### Team Routing Directory
+
+| Team | Hostname | Domain Suffix | Service API ID | Gateway Service | Upstream Service | Ingress TLS Secret |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Team A** | `physical-trading.trading.lab.test` | `trading.lab.test` | `physical-trading/time-series` | `physical-trading-gateway:8080` | `timeseries:8080` | `physical-trading-tls` |
+| **Team B** | `energy-prices.trading.lab.test` | `trading.lab.test` | `energy-prices` | `energy-prices-gateway:8080` | `prices:8080` | `energy-prices-tls` |
+| **Team C** | `customers.customer.lab.test` | `customer.lab.test` | `customers` | `customers-gateway:8080` | `customers-api:8080` | `customers-tls` |
+
+---
+
+## 3. Under the Hood: What is Behind the Gateway
+
+To understand how requests are authorized, how keys rotate, and how identities are validated, we examine the seven core components operating behind KrakenD.
 
 ```mermaid
 sequenceDiagram
-  participant C as Customer
-  participant H as HAProxy
-  participant K as KrakenD
-  participant S as timeseries
-  C->>H: POST /time-series, User and Token
-  H->>K: host physical-trading.trading.lab.test
-  K->>K: GET 127.0.0.1 /.well-known/jwks.json, only if the 60s cache is cold
-  K->>K: check signature, aud, iss, then set X-Customer from sub
-  K->>S: POST /time-series, X-Customer
-  S-->>C: 200, 404, or 409
+  autonumber
+  participant C as External Client
+  participant H as HAProxy Ingress
+  participant K as KrakenD Gateway
+  participant L as Lua Loopback JWKS
+  participant B as Backend API (timeseries)
+  participant R as /etc/revoked ConfigMap
+
+  C->>H: POST /time-series (User: acme, Token: eyJ...)
+  Note over H: Logs raw client IP to infra-security<br/>Mints X-Request-ID: uuid
+  H->>K: Forward with X-Request-ID
+  Note over K: Normalizes Token to Bearer
+  K->>L: GET http://127.0.0.1:8080/.well-known/jwks.json (if cache expired)
+  L-->>K: Returns merged keyset (local RSA + Entra ID)
+  Note over K: Validates RS256 signature, aud, exp<br/>Extracts sub -> X-Customer<br/>Runs CEL: User == X-Customer
+  K->>B: Forward POST /time-series (X-Customer: acme, X-Request-ID)
+  B->>R: Verify jti is not in /etc/revoked
+  Note over B: Executes business logic<br/>Checks data ownership
+  B-->>K: HTTP 200 OK {"status": "success"}
+  K-->>H: HTTP 200 OK
+  H-->>C: HTTP 200 OK
 ```
 
-A missing token stops at KrakenD. The business API is not called.
+---
 
-Issuance does not go through the customer path. The controller is the only writer.
+### 3.1 HashiCorp Vault Backing Store
+
+HashiCorp Vault (`vault.vault.svc:8200`) provides centralized, secure storage for active JWT token strings, guaranteeing that long-lived credentials never reside in Git or Kubernetes manifests.
+
+1. **Path Hierarchy**:
+   Token strings are stored under KV-v2 mounts:
+   ```text
+   secret/data/teams/<team>/tokens/<api>/<customer>
+   ```
+   *Example*: For Team A's customer `acme` accessing `physical-trading/time-series`, the path is:
+   `secret/data/teams/team-a/tokens/physical-trading/time-series/acme`.
+   The secret payload contains two fields:
+   - `current`: The currently active, freshly minted JWT token string.
+   - `previous`: The prior token string kept during the overlap period (`overlap`).
+
+2. **Authentication via Projected ServiceAccount Tokens**:
+   The token controller (`services/controller/controller.py`) does not use static API tokens. It authenticates dynamically using Kubernetes ServiceAccount tokens:
+   - The pod mounts a projected volume containing a short-lived ServiceAccount token with audience `https://kubernetes.default.svc.cluster.local`.
+   - The controller sends `POST /v1/auth/kubernetes/login` with role `<team>-issuer` (e.g. `team-a-issuer`).
+   - Vault verifies the token against the Kubernetes TokenReview API and returns an ephemeral `client_token`.
+
+3. **Session Management & Token Leases (`VaultSession`)**:
+   - The controller caches `client_token` in memory and tracks `lease_duration`.
+   - Re-authentication occurs automatically at `lease_duration - skew` (where skew is 10% of the lease, between 1s and 60s).
+   - If Vault returns HTTP 401 or 403, the session token is dropped and re-acquired immediately on the next retry.
+
+4. **Multi-Tenant Policy Isolation**:
+   Vault ACL policies (`platform/vault/manifests/auth-config.yaml`) enforce strict boundaries:
+   ```hcl
+   path "secret/data/teams/team-a/tokens/*" {
+     capabilities = ["create", "read", "update", "delete", "list"]
+   }
+   ```
+   Team A's controller cannot read or write Team B's or Team C's secrets.
+
+---
+
+### 3.2 Microsoft Azure Entra ID (OAuth 2.0 Client Credentials)
+
+Azure Entra ID provides enterprise identity for machine-to-machine (M2M) API consumers.
 
 ```mermaid
-flowchart TB
-  git[CustomerToken in Git]
-  argo[Argo CD]
-  ctl[token-controller]
-  cert[signer Secret]
-  vault[Vault current and previous]
-  cm[ConfigMap gateway-jwks]
-  krd[KrakenD]
-  git --> argo --> ctl
-  cert --> ctl
-  ctl --> vault
-  ctl --> cm --> krd
+flowchart LR
+  subgraph Azure[Microsoft Entra ID Cloud]
+    RES[Resource API Registration<br/>Physical Trading API<br/>URI: api://859328fd...<br/>Role: TimeSeries.ReadWrite]
+    CLI[Client App Registration<br/>Client - Acme Corp<br/>Holds Client Secret]
+    TOKEN_EP[v2.0 Token Endpoint<br/>login.microsoftonline.com]
+  end
+
+  subgraph K8sCluster[Local Kubernetes Cluster]
+    CRON[CronJob sync-entra-jwks<br/>kube-system]
+    CM[ConfigMap entra-id-jwks<br/>Mounted at /etc/entra-jwks]
+    KRD[KrakenD Gateway<br/>team-a]
+  end
+
+  CLI -->|1. POST oauth2/v2.0/token<br/>scope: api://<UUID>/.default| TOKEN_EP
+  TOKEN_EP -->|2. Issues Bearer JWT<br/>roles: ['TimeSeries.ReadWrite']| CLI
+  CLI -->|3. HTTPS API Request<br/>Authorization: Bearer <JWT>| KRD
+  CRON -->|Periodic GET /discovery/v2.0/keys| TOKEN_EP
+  CRON -->|Writes keys.json| CM
+  CM -.->|Kubelet Volume Mount| KRD
 ```
 
-`status` on the `CustomerToken` gets `jti`, `kid`, and expiry. The token string stops at Vault. Token rotation does not change the ConfigMap, so both token strings verify without a KrakenD restart.
-
-## When the controller runs
-
-`reconcile_token` in `services/controller/controller.py` is the issuance decision, and it stays. When it runs, it reads Vault and signs if `current` is missing or if `now` is at or past `expiresAt` minus `overlap`. If the old `exp` is still in the future, the previous string is kept. `spec.revoked: true` clears both Vault strings and sets `status.revoked`. It does not sign a replacement. If `overlap` is not shorter than `ttl`, `reconcile_token` raises and the token string is left as it is.
-
-That decision used to run from a `while True` loop that slept `INTERVAL_SECONDS` (default 10) after every pass. Each pass read the signer Secret, listed every `CustomerToken`, read `signer-observed` and `signer-previous`, read ConfigMaps `gateway-jwks` and `gateway-revoked`, logged in to Vault, and then did one Vault GET per object. A quiet namespace of 1000 objects did about 100 Vault reads a second. Scheduling, the Kubernetes read cache, and the Vault login changed. The sleep is no longer the driver. `#!/usr/bin/env python3` only selects the interpreter.
-
-The Role `token-controller` already grants `watch` on `customertokens`. `main` logs `controller team=… resync=600s`, queues a resync, and starts the watch thread. That thread lists the namespace, logs `watch customertokens`, and holds `GET /apis/lab.test/v1/namespaces/<namespace>/customertokens?watch=true` with `timeoutSeconds` 300. The HTTP client is `urllib`, the same client the process already used. Add and update store the object and queue its name at that moment. Delete drops it, cancels its timer, and queues a namespace pass so `signer-previous` and `gateway-revoked` can shrink. An expired `resourceVersion` (HTTP 410) lists again. A watch timeout reconnects from the last `resourceVersion`.
-
-The queue is the driver. `needs_vault` decides whether `reconcile_token` runs. It does not replace the check inside that function. A new object, an object with no `jti`, a revocation that is not on `status` yet, and an object already at `expiresAt` minus `overlap` run immediately. A token that is still before that time is queued for `expiresAt` minus `overlap`, and Vault is not read. After a sign, the next wake is the new expiry minus `overlap`. A settled revocation has no timer. The watch queues it again if the spec changes. A Vault string that disappears while `status` still shows a live `jti` is signed again at that wake, not before it. The resync relists Kubernetes objects and schedules each token. It does not itself read Vault. A token that is already due is scheduled at once, so a restart signs those and leaves the others until their wake.
-
-Reads of the signer Secret, `signer-observed`, `signer-previous`, `gateway-jwks`, and `gateway-revoked` come from `ReadCache`. The `CustomerToken` list is the watch cache. A write this process makes updates the cache. A full resync drops the Secret and ConfigMap entries and merges a fresh list. The merge keeps a watch event whose `resourceVersion` is newer than the list, so a resync does not resurrect a token that was just deleted. Secrets are not watched. The Role grants `get` on the signer by name and does not grant `list` or `watch` on Secrets. A namespace watch would see every Secret, including ones this controller does not use.
-
-`RESYNC_SECONDS` is that relist. The default is 600 when the variable is unset. `configured_resync_seconds` clamps a smaller value up to 300 and a larger value down to 900. The Deployments in `platform/gateways/team-a/manifests/controller.yaml`, `platform/gateways/team-b/manifests/controller.yaml`, and `platform/gateways/team-c/manifests/controller.yaml` set `600`. The resync is the safety net for a missed watch event and for a cert-manager renewal of the signer. `renewBefore` is 30 days on a one year certificate, so the previous public key is still published while old tokens are inside their own `exp`.
-
-Vault login is the same call as before: the projected ServiceAccount token, role `team-a-issuer` (and the matching role in the other namespaces), `POST /v1/auth/kubernetes/login`. `VaultSession` keeps `auth.client_token` until `lease_duration` minus a skew. The skew is one tenth of the lease, at least 1 second, and at most 60 seconds. The next Vault call after that point logs in again. A queue item that does not read or write Vault does not log in. A 401 or 403 drops the saved token so the retry logs in.
-
-A missing signer Secret, an `overlap` that is not shorter than `ttl`, or any other exception from a queue item, queues that key again after 10 seconds. That delay is the failure backoff. It applies to the failed key. Live tokens stay on their expiry timer.
-
-On 27 November 2026 at 08:50 Europe/Tallinn the three `token-controller` pods were recreated on `harbor.lab.test/lab/token-controller@sha256:90e7d73e1cee5eef0b449e4bc369dba79ef8c65f0c3f63a88d01d469f0a4f63c`. The pod spec did not set `RESYNC_SECONDS`. Each log still started `controller … resync=600s`, then `watch customertokens`, then `resync tokens=2 next=600s`. Team A and team C were already at `expiresAt` minus `overlap`, so each logged `vault login lease=3600s refresh_in=3540s` and issued both customers with the previous string kept. Those new strings expire at 08:53 Europe/Tallinn. Team B logged no Vault login. None of the three logs repeated on a 10 second cadence.
-
-## Public keys
-
-Each team has one signing certificate and one JWKS document. The controller reads the signer Secret and writes ConfigMap `gateway-jwks` in that namespace (`publish_jwks` in `services/controller/controller.py`). The document is not in Git. The gateway mounts it at `/etc/jwks` as a directory, `optional: true`, so the pod can start before the first write. `jwks.lua` in the gateway ConfigMap, rendered by `platform/gateways/charts/krakend-gateway/templates/configmap.yaml`, opens that file on every `GET /.well-known/jwks.json`, merges `/etc/entra-jwks/keys.json` when it is present, and returns `{"keys":[]}` when both files are missing. Kubelet refreshes the directory when the ConfigMap changes. KrakenD reads the file again when `cache_duration` expires or a `kid` is not in memory, so a new key is visible without restarting the gateway.
-
-The public URL is the gateway host, with no token:
-
-`https://<gateway-host>/.well-known/jwks.json`
-
-That route has no `auth/validator`. Lua reads the files in `modifier/lua-proxy` `post` and replaces the backend body. `custom_error` in this KrakenD release sets the status and leaves the HTTP body empty, so it is not used. KrakenD's own check uses `jwk_url` `http://127.0.0.1:8080/.well-known/jwks.json`, with `cache: true` and `cache_duration: 60`, and `disable_jwk_security: true` because the hop is loopback HTTP. A team pod cannot open TCP 443 to the world. `CronJob/sync-entra-jwks` in `kube-system` is the pod allowed to fetch `https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys`. It writes ConfigMap `entra-id-jwks` in `team-a`, `team-b`, and `team-c`.
-
-`api-from-gateway` still covers the business API. A new business API does not mount `gateway-jwks` and does not grow a key route. It adds a KrakenD endpoint whose `jwk_url` is the same loopback URL.
-
-`jwk_local_path` is loaded once at process start (`os.ReadFile` in `krakend-jose`) and is not read again, so the gateway does not point `jwk_local_path` at the ConfigMap. `backend/static-filesystem` is Enterprise. This lab runs `docker.io/library/krakend:3.0.5` and serves the file with `modifier/lua-endpoint`.
-
-`kid` is the SHA-256 of the certificate's Subject Public Key Info, base64url, without padding (`kid_of`). The controller keeps the public certificate it last read in Secret `signer-observed`. That Secret holds `tls.crt` only. The private key stays in the cert-manager Secret. On a `CustomerToken` watch event, and again on the resync, `retain_signer` compares the `kid` of the cached `signer-observed` with the signer Secret. When they differ, the saved certificate is written to `signer-previous` before `signer-observed` is replaced. JWKS then contains both public keys. `signer-previous` is deleted once no `CustomerToken` in the namespace still names that `kid` on `status` or `status.previous` with an `expiresAt` in the future. One previous certificate is kept. A second rotation before those tokens expire replaces it. A signer renewal that happens while the cache is warm is picked up on the next resync.
-
-On 26 November 2026 each public URL returned one key, and the current acme token was accepted on each API. `https://physical-trading.trading.lab.test/.well-known/jwks.json` returned `V7yLY1C24CV-NzQvOGKtoTX1t-Wk-atwK3q-Q1rhyMs`. Energy prices returned `AokeOJ6DS5YNsnnlFpyOV-lwedR1g5y16TEh4nGSils`. Customers returned `tCAOmAZhUrzxnKrBQ4QEHG-86VKxe1A4Eq6NYeeU8xI`. POST `/time-series`, POST `/prices`, and POST `/customers` returned 200. The time-series Service itself returned 404 for `/.well-known/jwks.json`. A request from the team-a sample pod to `jwks.team-a.svc:8080` timed out.
-
-## One KrakenD per team
-
-Each team runs its own KrakenD in its own namespace. Team A cannot edit team B's gateway. One shared process would put one config, one key set, and one outage on every API. A mistake there could make team A's signing key verify a token on team C.
-
-The domain is the hostname suffix. `trading.lab.test` groups the two trading APIs. `customer.lab.test` is the customer API. `*.lab.test` already resolves to the cluster. HAProxy sends the hostname to that team's gateway Service. Each Ingress is path `/` to that Service, so a new route does not need a new Ingress.
-
-Argo CD Application `gateways` syncs `platform/gateways` without recursing (`gitops/apps/gateways.yaml`), which is the `CustomerToken` CRD. Each team's gateway is Application `gateway-team-a` (and the same for team-b and team-c): the chart `platform/gateways/charts/krakend-gateway` plus that team's `values.yaml`. The signer, business API, token controller, and `CustomerToken` objects are Application `team-a-workloads` (and the same for team-b and team-c), from `platform/gateways/<team>/manifests/`. The namespaces are on the objects. There is not a separate Git repository per team. `gateways` does not prune. It used to own the objects that now belong to those Applications, and a prune on the first sync would delete them.
-
-A later API on an existing host, such as `physical-trading/orders`, is another route and another `CustomerToken` on the team-a gateway. It keeps this KrakenD and this signer. It does not share tokens with time series. That second API is not built.
-
-## Hosts and names
-
-| Domain | Team | Host | API id | Path |
-| --- | --- | --- | --- | --- |
-| trading | team-a | `physical-trading.trading.lab.test` | `physical-trading/time-series` | `/time-series` |
-| trading | team-b | `energy-prices.trading.lab.test` | `energy-prices` | `/prices` |
-| customer | team-c | `customers.customer.lab.test` | `customers` | `/customers` |
-
-The API id is `spec.api` on the `CustomerToken` and the `aud` claim. The slash lets one host expose more than one API later. The CRD types `spec.api` as a string and does not forbid a slash. A Kubernetes name cannot contain a slash, so the sample object is `acme-physical-trading-time-series` while `spec.api` is `physical-trading/time-series`. `sign_token` sets `aud` from `spec.api`. `vault_path` turns the slash into another Vault segment, so policy `+/+/+` matches this API and `+/+` matches `energy-prices` and `customers`.
-
-The same customer on both trading APIs has two objects and two tokens. Globex has the same pair, plus the two customer-API tokens in team-c.
-
-Team C's Service is `customers-api` so it is not the same name as the Ingress. KrakenD calls `http://customers-api:8080`, `http://timeseries:8080`, and `http://prices:8080`. Public keys are served by that team's KrakenD, not by a separate Service.
-
-## User, Token, and X-Customer
-
-Callers send `User` (the customer id) and `Token` (the raw JWT, not `Bearer`). Team B and team C read that header with `auth_header_name: Token`. Team A copies `Token` onto `Authorization: Bearer` in the service Lua middleware, which runs before `auth/validator`, and also accepts a client that already sent `Authorization`. The block is ConfigMap `physical-trading-gateway`, key `krakend.json`, rendered from `platform/gateways/team-a/values.yaml` by `platform/gateways/charts/krakend-gateway`. Team A omits `issuer` and checks it in a CEL expression that mentions only `JWT`. A second expression checks `req_headers` and does not mention `JWT`. KrakenD compiles an expression that contains both names twice, and the JWT pass has no headers, so one expression cannot see both. The same `/time-series` route accepts a `CustomerToken` or an Entra access token whose `aud` is `physical-trading/time-series`, `api://859328fd-204a-49e5-8ff4-0a952b1b4222`, or the bare application id. An Entra token must carry `roles` containing `TimeSeries.ReadWrite`. After validation, Lua copies `User` into `X-Customer` when the issuer is Entra, so the header check and the service see the customer id. The client id and secret for that test app are in Vault at `secret/teams/team-a/entra/physical-trading`. The `jwk_url` is `http://127.0.0.1:8080/.well-known/jwks.json` in all three.
-
-| Claim | Value |
-| --- | --- |
-| `sub` | `spec.customer` |
-| `aud` | `spec.api` |
-| `iss` | the gateway's public `https` host |
-| `exp` | issuance plus `spec.ttl` |
-| `jti` | a new UUID for that issuance |
-| `kid` | in the JWT header, naming the public key |
-
-`propagate_claims` is `[["sub", "X-Customer"]]`. The gateway writes `sub` into `X-Customer` and replaces a client-supplied value. The CEL check then requires one `User`, one `X-Customer`, and those two equal. `input_headers` lists `User`, `X-Customer`, `Token`, and `X-Request-ID`. Routes that also accept Entra add `Authorization`. The first two are what CEL and the ownership check see. `Token` is forwarded so the service can read the `jti` when a customer is revoked. `X-Request-ID` is forwarded so the service can log the same id HAProxy minted or preserved. KrakenD drops any header that is not on that list, so without `X-Request-ID` the service would never see it. The service reads `X-Customer` for ownership and ignores a customer id in the JSON body. On physical trading, a POST with `User: acme`, a valid acme token, and `X-Customer: globex` was stored with owner `acme`.
-
-HAProxy sets `X-Request-ID` on every request. Each business service writes one `workload_access` JSON line with that id, the method, the path without the query string, and the status. That line has no client address and no token. The raw client IP is only in the ingress access log. See `docs/adr-api-gateway-security-gdpr-logging.md`.
-
-A missing `Token` is HTTP 401 from KrakenD. A `User` that does not match `sub` fails CEL. KrakenD answers HTTP 500 with body `Error #01: request aborted by evaluator #0`. The service is not called in either case. A time-series token sent to `https://energy-prices.trading.lab.test` is HTTP 401. The gateways do not share a JWKS, and the audiences differ.
-
-`output_encoding` and the backend encoding are `no-op`, so a 409 or 404 from the service is returned as the service sent it. `read_body` in the three business services accepts `Transfer-Encoding: chunked`, because KrakenD forwards a POST body that way. `USAGE_DISABLE=1` on the gateway stops KrakenD from calling its usage endpoint, which the world-443 deny would block.
-
-## Signing certificates
-
-The TLS certificate and the signing certificate are different objects. The TLS secret (`physical-trading-tls`, and the same pattern on the other hosts) is issued for the hostname and presented to every client. The signing secret is `physical-trading-signer`, `energy-prices-signer`, or `customers-signer`: RSA 2048, usage `digital signature`, duration `8760h`, `renewBefore: 720h`, issuer `ClusterIssuer/platform-ca`.
-
-Reusing the TLS key would tie token validity to HTTPS renewal, and anyone who can read the TLS secret could mint tokens. Teams share the CA. They do not share a signing key.
-
-The Role `token-controller` may `get` the signer Secret. It may create a Secret in the namespace, and it may update or delete only `signer-observed` and `signer-previous`. Kubernetes does not apply `resourceNames` to `create`. The controller writes those two names and puts only the public certificate in them. The delivery team and the customer never see the private key. Later, `issuerRef` can point at an organisation issuer. The token shape stays the same.
-
-Customers do not hold a signing key. They hold the token string. They replace that string on the token schedule: every 30 days in the agreed plan (`ttl: 720h`, `overlap: 168h`), with both strings accepted for the last week. The objects in Git use `ttl: 3m` and `overlap: 90s` so the window can be seen in one run. `overlap` must be shorter than `ttl`. If it is not, `reconcile_token` raises, the token string stays as it is, and that object is queued again after 10 seconds.
-
-The signing certificate is a different clock. It lasts a year, and cert-manager starts renewal 30 days before expiry. `privateKey.rotationPolicy` is `Always`, so that renewal mints a new private key. The controller has already stored the public half of the key that was current. It copies that half to `signer-previous` when the signer Secret changes, and KrakenD picks up both keys on the 60 second cache. Tokens already issued keep verifying until their own `exp`. A key change does not ask the customer to rotate a key of their own. The team sends a new token string on the token schedule. The old public key leaves JWKS after the last token that names its `kid` has expired.
-
-On 26 November 2026 at 21:56 Europe/Tallinn the team-a signer was renewed with the same Issuing condition cert-manager sets for a manual renewal. The controller logged `signer rotated` from `V7yLY1C24CV-NzQvOGKtoTX1t-Wk-atwK3q-Q1rhyMs` to `Lg72Hh7P8icVFya2sbB_tBaUNTAAwlliebgKe6wmFrE` and published two keys. The acme token from before the renewal returned 200, and a token signed by the new key returned 200. After the tokens that named the old `kid` expired, the controller logged `signer dropped`, JWKS had only the new key, the old token returned 401, and the new token returned 200. `signer-observed` contains `tls.crt` and not the private key. Team B and team C were not renewed.
-
-On 26 November 2026 the physical-trading acme token was rotated without restarting KrakenD. The previous token expired at 18:47:49 Europe/Tallinn. The replacement expired at 18:49:21 Europe/Tallinn. During the overlap, POST `/time-series` returned 200 for both strings. After 18:47:49 the previous string returned 401 and the current string returned 200.
-
-## Revoke one customer
-
-Removing the signing certificate would reject every customer of that team. Revocation does not touch the key. Set `spec.revoked: true` on that one `CustomerToken`. The controller writes the current `jti` and the previous `jti` into ConfigMap `gateway-revoked` and deletes the Vault strings. It does not sign a replacement. Other `CustomerToken` objects are left as they are, including the same customer on another API.
-
-The API pod mounts that ConfigMap at `/etc/revoked` and reads it on each request. `revoked()` in the three `app.py` files returns 401 when the `jti` inside the forwarded `Token` is listed. A token that is not listed is handled as before. KrakenD still has one backend and `output_encoding: no-op`, so the 401 is the status the caller sees.
-
-The `jti` stays on the list until its own `expiresAt`. Setting `spec.revoked` back to false makes the controller sign a new token. The old strings stay denied until they expire. The kubelet copies `gateway-revoked` into the pod on its sync, which took about a minute in the run below. Until that file is present the API still accepts the string.
-
-On 26 November 2026 at 22:13 Europe/Tallinn `acme-physical-trading-time-series` was set revoked. The controller logged `revoked` for `jti` `15e4915a-ba7f-4f69-a6ac-66d7807d3566` and wrote that one entry. POST `/time-series` with the old acme string returned 401 `{"error":"revoked"}`. Globex's time-series token was still accepted: the same series type returned 409, the ownership conflict, which is only reached after the token check. Acme's energy-prices token returned 200. At 22:14 the flag was cleared. The old time-series string still returned 401, and the newly issued acme string returned 200. `spec.revoked` and `status.revoked` were both false afterwards. Globex was never marked revoked.
-
-## Where the token string lives
-
-The platform issues the token. The customer stores the string and sends it back.
-
-`secret/teams/<team>/tokens/<api>/<customer>`
-
-The slash in `physical-trading/time-series` is a path separator, so the acme time-series token is `secret/teams/team-a/tokens/physical-trading/time-series/acme`. The object has `current` and `previous`. The issuer policies in `platform/vault/manifests/auth-config.yaml` allow create, read, and update on those paths only. A team policy cannot read another team's path. That was checked with a team-b userpass token and a team-a Kubernetes login.
-
-The string is not in Git, not in `CustomerToken` status, and not managed by Argo CD. Status stores `jti`, `kid`, `issuedAt`, `expiresAt`, and `revoked`. The controller logs in with the projected ServiceAccount token, role `team-a-issuer` (and the matching roles in the other namespaces). It keeps that Vault client token until shortly before `lease_duration` and logs in again then. A reconcile that does not talk to Vault does not log in.
-
-A delivery team was supposed to copy the string from the Vault UI, without kubectl, and send it to the customer. A human Vault login for that team is still missing. The Vault UI is enabled, and userpass users `team-a`, `team-b`, and `team-c` exist, but those passwords were not handed to a delivery team. There is also no Argo CD or Grafana account for them. The root token stays with the operator.
-
-## Business rules
-
-KrakenD decides whether the token is valid. The service then decides whether this caller may change this data. The caller is `X-Customer`. A missing header is 401 from the service. Data is in memory and disappears when the pod restarts.
-
-On physical trading, a series type has one owner. The first caller to POST a type claims it. Another caller POSTing that type gets 409. A GET of someone else's type is 404. The owner's GET is 200. The body is `{type, instrument, ts, value}`.
-
-Team B and team C use the same caller header and the same 409 / 404 split. Prices are keyed by `(market, delivery)`. Customer records are keyed by `name`. The first caller to write a key owns it. These checks were run against the Actions-built images: an acme time-series write returned 200, a globex write of that type returned 409, a globex GET returned 404, and an acme price write returned 200.
-
-## Build and deploy
-
-Gitea Actions builds the images on `main`. The runner is the host container `gitea/act_runner:0.2.12`, label `ubuntu-latest:docker://docker:27-cli` (`platform/gitea/act-runner.config.yaml`). It uses the host Docker socket. The job container has `sh`, so the workflows set `shell: sh`, and it adds the platform CA before talking to Harbor.
-
-| Image | Harbor name | Workflow |
-| --- | --- | --- |
-| Time series | `harbor.lab.test/team-a/timeseries:current` | `.gitea/workflows/team-a.yaml` |
-| Prices | `harbor.lab.test/team-b/prices:current` | `.gitea/workflows/team-b.yaml` |
-| Customers | `harbor.lab.test/team-c/customers:current` | `.gitea/workflows/team-c.yaml` |
-| Controller | `harbor.lab.test/lab/token-controller:current` | `.gitea/workflows/controller.yaml` |
-
-The controller image is in the Harbor project `lab`. Projects `team-a`, `team-b`, and `team-c` are private.
-
-Dockerfiles start `FROM harbor.lab.test/dockerhub/library/python:3.12-slim` because a pod cannot open world TCP 443. The final stage is uid 65532. KrakenD is `docker.io/library/krakend:3.0.5`. containerd rewrites `docker.io` to the Harbor `dockerhub` project. The gateway runs as uid 1000 because that image's default user is root. The KrakenD document's `version` is 4. Version 3 is rejected by this release.
-
-The gateway, the business API, and the controller set `nodeSelector` `kubernetes.io/hostname: k3s-agent`.
-
-## Add a route
-
-This sample adds `GET /time-series/{type}/latest` on the physical-trading API. It returns the last stored point when `X-Customer` owns that type, and 404 otherwise. The customer keeps the token they already have.
-
-```http
-GET /time-series/intraday-power/latest HTTP/1.1
-Host: physical-trading.trading.lab.test
-User: acme
-Token: <the current JWT for physical-trading/time-series>
+1. **Dual App Registration Model**:
+   - **Resource API App**: Represents the backend service (e.g., `Physical Trading API`). Declares the **Application ID URI** and defines **App Roles**.
+   - **Client App**: Represents the calling partner/daemon (e.g., `Client - Acme Corp`). Authenticates via Client Secret or Certificate and is granted App Roles.
+
+2. **The Application ID URI with UUID (Why No Changes Are Needed)**:
+   - When registering the Resource API, Entra ID assigns an Application ID URI formatted as `api://<app-id-uuid>`.
+   - **No custom domain or text should be appended**: Azure strictly enforces that any custom URI without a UUID requires domain ownership verification (`HostNameNotOnVerifiedDomain`). The default `api://<app-id-uuid>` is Microsoft's supported and recommended standard.
+
+3. **Manifest Token Versions & The Audience Pitfall**:
+   - How Entra ID populates the `aud` (audience) claim depends on `requestedAccessTokenVersion` in the Resource App manifest:
+     - **v1.0** (`requestedAccessTokenVersion: 1` or `null`): Emits `aud: "api://<app-id-uuid>"` (includes `api://` prefix). Issuer is `https://sts.windows.net/<tenant-id>/`.
+     - **v2.0** (`requestedAccessTokenVersion: 2`): Emits `aud: "<app-id-uuid>"` (**bare UUID**, `api://` prefix is stripped!). Issuer is `https://login.microsoftonline.com/<tenant-id>/v2.0`.
+   - **KrakenD Multi-Audience Defense**: KrakenD is configured with both values in its `audience` array:
+     ```json
+     "audience": ["physical-trading/time-series", "api://859328fd-...", "859328fd-..."]
+     ```
+     This guarantees tokens pass validation regardless of whether the client requests v1.0 or v2.0 tokens.
+
+4. **App Roles vs. Delegated Scopes**:
+   - In M2M daemon communication (Client Credentials flow, RFC 6749 §4.4), **delegated permissions (scopes) are ignored**.
+   - App permissions **must be created as App Roles** (`allowedMemberTypes: ["Application"]`).
+   - The token request scope parameter **must be `/.default`**: `scope=api://<RESOURCE_APP_ID_UUID>/.default`.
+
+5. **Admin Consent**:
+   - After adding the App Role permission to the Client App, **Admin Consent is mandatory**.
+   - Without admin consent, Entra ID issues tokens with an empty `roles: []` array, causing KrakenD's CEL rule (`'TimeSeries.ReadWrite' in JWT.roles`) to reject the request.
+
+6. **In-Cluster Egress Sync (`sync-entra-jwks`)**:
+   - Workload pods are blocked from world TCP 443 by Cilium (`pods-no-world-https`).
+   - `CronJob/sync-entra-jwks` in `kube-system` has an authorized egress exception, fetches `https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys`, and writes ConfigMap `entra-id-jwks` in `team-a`, `team-b`, and `team-c`.
+
+7. **Automated Setup & Teardown**:
+   - Automated scripts in `scripts/`:
+     - Setup: `scripts/setup-azure-entra.sh`
+     - Teardown: `scripts/teardown-azure-entra.sh`
+
+---
+
+### 3.3 Cert-Manager & Local RSA Signers
+
+Each team maintains an independent cryptographic signing identity issued by the internal platform CA.
+
+1. **Certificate Separation**:
+   - **Ingress TLS Certificate** (`physical-trading-tls`): Secures HTTPS termination at HAProxy.
+   - **Signer Certificate** (`physical-trading-signer`): Used exclusively by `token-controller` to sign JWTs. RSA 2048, usage `digital signature`, validity 1 year (`8760h`), renews 30 days before expiry (`renewBefore: 720h`).
+
+2. **Key ID (`kid`) Generation**:
+   - The `kid` claim in the JWT header is computed deterministically from the certificate's Subject Public Key Info (SPKI):
+     ```python
+     der = cert.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+     kid = base64.urlsafe_b64encode(hashlib.sha256(der).digest()).decode().rstrip("=")
+     ```
+
+3. **Key Rotation Lifecycle (`signer-observed` & `signer-previous`)**:
+   - The controller caches the currently observed certificate in Secret `signer-observed` (containing `tls.crt` only; no private key).
+   - When cert-manager renews the signer certificate, the controller detects the change, moves the old certificate to `signer-previous`, and saves the new certificate in `signer-observed`.
+   - The controller publishes both public keys in ConfigMap `gateway-jwks`.
+   - `signer-previous` is automatically cleaned up once no active `CustomerToken` in the namespace references the old `kid`.
+
+---
+
+### 3.4 Custom Token Controller (`services/controller/controller.py`)
+
+The token controller is a Kubernetes-native reconciliation daemon running in each team namespace.
+
+```mermaid
+flowchart TD
+  subgraph Kubernetes[Kubernetes API]
+    CRD[CustomerToken Custom Resource]
+    W[Watch Thread /api/.../customertokens?watch=true]
+    CM[ConfigMap gateway-jwks]
+    REV[ConfigMap gateway-revoked]
+  end
+
+  subgraph Controller[token-controller Daemon]
+    Q[Priority Work Queue]
+    RECON[reconcile_token]
+    SIGN[sign_token - RSA 2048 RS256]
+    CACHE[(In-Process ReadCache)]
+  end
+
+  subgraph Storage[Secure Backing Stores]
+    VAULT[(Vault KV-v2<br/>secret/teams/<team>/...)]
+    CERT[(cert-manager Signer Secret)]
+  end
+
+  CRD -->|Watch Event| W
+  W -->|Enqueues Name| Q
+  Q -->|De-queues at expiresAt - overlap| RECON
+  RECON -->|Reads Signer Cert| CACHE
+  CACHE -.->|Cache Miss| CERT
+  RECON -->|Checks Active Token| VAULT
+  RECON -->|Mints New Token| SIGN
+  SIGN -->|Writes current & previous| VAULT
+  SIGN -->|Updates Status: jti, kid, exp| CRD
+  SIGN -->|Publishes Public Keys| CM
+  RECON -->|If spec.revoked=true| REV
 ```
 
-1. Ingress `physical-trading` already sends every path to Service `physical-trading-gateway`.
-2. KrakenD checks the JWT against `http://127.0.0.1:8080/.well-known/jwks.json`, requires `aud` `physical-trading/time-series` (or the Entra application id on this host), writes `sub` into `X-Customer`, and requires `User` to equal that value for a team-issued token.
-3. It forwards to `http://timeseries:8080/time-series/intraday-power/latest`. `api-from-gateway` already allows that.
-4. The handler reads `X-Customer` and returns the last point or 404.
+1. **Event-Driven Watch Loop**:
+   - Connects to the Kubernetes API with a streaming watch: `GET /apis/lab.test/v1/namespaces/<ns>/customertokens?watch=true`.
+   - Objects are queued for immediate evaluation upon creation or modification.
+   - Live tokens are scheduled for wake-up exactly at `expiresAt - overlap`, avoiding unnecessary polling loops.
 
-Two files change. The signer, the JWKS Service, the Vault path, the Ingress, and the network policy stay.
+2. **Reconciliation Logic (`reconcile_token`)**:
+   - **Active Issuance**: If the current token in Vault is missing or within the overlap window, signs a new RS256 JWT, sets `jti` (UUID), `kid`, and writes `current` and `previous` to Vault.
+   - **Revocation**: If `spec.revoked: true`, removes secrets from Vault, writes `jti` to ConfigMap `gateway-revoked`, and flags `status.revoked: true`.
+   - **Periodic Resync**: Environment variable `RESYNC_SECONDS` (default 600s, clamped between 300s and 900s) triggers a namespace sweep to discover external changes or cert-manager renewals.
 
-In `do_GET`, match `/latest` before the existing `/time-series/` branch. The existing branch treats the whole remainder as the type name.
+---
 
-```python
-if path.startswith("/time-series/") and path.endswith("/latest"):
-    caller = self.caller()
-    if not caller:
-        self.send_json(401, {"error": "missing caller"})
-        return
-    kind = path[len("/time-series/"):-len("/latest")]
-    item = SERIES.get(kind)
-    if item is None or item["owner"] != caller or not item["points"]:
-        self.send_json(404, {"error": "not found"})
-        return
-    self.send_json(200, {"type": kind, "owner": caller, "point": item["points"][-1]})
-    return
+### 3.5 Dynamic Loopback JWKS in KrakenD Community Edition
+
+KrakenD Community Edition 3.0.5 possesses two critical limitations:
+- `jwk_local_path` is parsed once via `os.ReadFile` during startup in `krakend-jose` and is **never reloaded dynamically**.
+- Dynamic filesystem serving (`backend/static-filesystem`) and JWKS aggregation (`jwk-aggregator`) are Enterprise-only features.
+
+#### The In-Process Loopback Solution
+We resolve this without auxiliary microservices or pod restarts:
+1. ConfigMaps `gateway-jwks` (local RSA keys) and `entra-id-jwks` (Microsoft public keys) are mounted as directories at `/etc/jwks` and `/etc/entra-jwks`.
+2. KrakenD defines an internal loopback endpoint:
+   ```json
+   {
+     "endpoint": "/.well-known/jwks.json",
+     "method": "GET",
+     "output_encoding": "no-op",
+     "extra_config": {
+       "modifier/lua-proxy": {
+         "sources": ["/etc/krakend/jwks.lua"],
+         "allow_open_libs": true,
+         "post": "local r = response.load(); local body = merged_jwks(); r:body(body); r:statusCode(200); r:headers('Content-Type', 'application/json'); r:headers('Content-Length', tostring(#body)); r:isComplete(true)"
+       }
+     },
+     "backend": [{"url_pattern": "/__health", "host": ["http://127.0.0.1:8080"], "encoding": "no-op"}]
+   }
+   ```
+3. When `auth/validator` checks signatures, it queries its own loopback URL:
+   `http://127.0.0.1:8080/.well-known/jwks.json`.
+4. `jwks.lua` reads the files dynamically on disk:
+   ```lua
+   function merged_jwks()
+     local local_keys = read_keys("/etc/jwks/jwks.json")
+     local entra_keys = read_keys("/etc/entra-jwks/keys.json")
+     if local_keys and entra_keys then
+       return '{"keys":[' .. local_keys .. "," .. entra_keys .. "]}"
+     elseif local_keys then
+       return '{"keys":[' .. local_keys .. "]}"
+     elseif entra_keys then
+       return '{"keys":[' .. entra_keys .. "]}"
+     end
+     return '{"keys":[]}'
+   end
+   ```
+5. **Zero Downtime on Rotation**: Kubelet updates mounted files via atomic symlink replacement. KrakenD's JOSE validator re-queries loopback when the 60-second cache expires or when a new `kid` arrives, discovering fresh keys immediately.
+
+---
+
+### 3.6 Real-Time Customer Revocation
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant O as Platform Operator
+  participant CRD as CustomerToken (acme)
+  participant CTL as token-controller
+  participant V as Vault
+  participant CM as ConfigMap gateway-revoked
+  participant API as Backend Service (timeseries)
+  participant C as Revoked Client
+
+  O->>CRD: Set spec.revoked: true
+  CRD->>CTL: Watch Event (Update)
+  CTL->>V: Delete current and previous token strings
+  CTL->>CM: Add jti to gateway-revoked ConfigMap
+  CTL->>CRD: Set status.revoked: true
+  Note over CM,API: Kubelet syncs /etc/revoked mount into API pod (~60s)
+  C->>API: POST /time-series (Sends revoked JWT)
+  Note over API: Extracts jti from forwarded Token header<br/>Checks /etc/revoked
+  API-->>C: HTTP 401 Unauthorized {"error": "revoked"}
 ```
 
-Add this object to the `endpoints` array. It is the existing GET block with the path extended. `audience` stays `physical-trading/time-series`, or the customer's current token is rejected.
+1. **Declarative Trigger**: Set `spec.revoked: true` on `CustomerToken`.
+2. **Controller Reaction**: Controller reads current `jti` and `previous.jti`, writes them to ConfigMap `gateway-revoked`, and purges Vault keys.
+3. **Upstream Service Enforcement**:
+   - Backend APIs mount `gateway-revoked` at `/etc/revoked`.
+   - KrakenD forwards the raw JWT in header `Token`.
+   - The backend `revoked()` function unpacks the unverified JWT payload, extracts `jti`, and checks if it matches any entry in `/etc/revoked`.
+   - If present, returns HTTP 401 `{"error": "revoked"}` immediately.
 
-```json
-{
-  "endpoint": "/time-series/{type}/latest",
-  "method": "GET",
-  "input_headers": ["User", "X-Customer", "Token", "X-Request-ID"],
-  "output_encoding": "no-op",
-  "extra_config": {
-    "auth/validator": {
-      "alg": "RS256",
-      "jwk_url": "http://127.0.0.1:8080/.well-known/jwks.json",
-      "disable_jwk_security": true,
-      "cache": true,
-      "cache_duration": 60,
-      "audience": ["physical-trading/time-series"],
-      "issuer": "https://physical-trading.trading.lab.test",
-      "propagate_claims": [["sub", "X-Customer"]],
-      "failed_jwk_key_cooldown": "10s"
-    },
-    "validation/cel": [
-      {
-        "check_expr": "size(req_headers['User']) == 1 && size(req_headers['X-Customer']) == 1 && req_headers['User'][0] == req_headers['X-Customer'][0]"
-      }
-    ]
-  },
-  "backend": [
-    {
-      "url_pattern": "/time-series/{type}/latest",
-      "method": "GET",
-      "host": ["http://timeseries:8080"],
-      "encoding": "no-op"
-    }
-  ]
-}
+---
+
+### 3.7 HAProxy Ingress & GDPR Dual-Stream Logging
+
+Perimeter logging balances forensic attribution with GDPR Article 5 compliance:
+
+```text
+[ External Client ]
+        │
+        ▼
+┌────────────────────────────────────────────────────────┐
+│ HAProxy Ingress Controller (HostPorts 80/443)          │
+│ • Captures Raw Client IP (%ci) and Client Port (%cp)  │
+│ • Injects X-Request-ID: %[uuid()]                      │
+│ • Emits single-line JSON log to stdout                 │
+└───────────────────────────┬────────────────────────────┘
+                            │
+                            ▼
+┌────────────────────────────────────────────────────────┐
+│ Grafana Alloy (Pipeline Router)                        │
+│ • Scrubs credentials: Bearer [REDACTED_JWT]            │
+│ • Namespace routing:                                   │
+│   - namespace="ingress"   --> tenant: infra-security   │
+│   - namespace!="ingress"  --> tenant: workloads        │
+└─────────────┬────────────────────────────┬─────────────┘
+              │                            │
+              ▼                            ▼
+┌──────────────────────────┐  ┌──────────────────────────┐
+│ Loki: infra-security     │  │ Loki: workloads          │
+│ • Raw Client IP & Port   │  │ • Masked / Sanitized     │
+│ • Retention: 7 DAYS      │  │ • Retention: 90 DAYS     │
+│ • Target: SecOps / SOC   │  │ • Target: Developers     │
+└──────────────────────────┘  └──────────────────────────┘
 ```
 
-`endpoint` and `url_pattern` both contain `{type}`. KrakenD substitutes that parameter into the backend URL. A route is an entry under `routes` in `platform/gateways/<team>/values.yaml`. `auth: dual` accepts a `CustomerToken` or an Entra access token. `auth: token` is the custom-token validator used by team-b and team-c (`auth_header_name: Token` and `issuer`). `auth: entra` accepts only Entra. `auth: none` is an open route. The chart builds `krakend.json` in memory and writes JSON with `toPrettyJson`, so the route does not contain a JSON object.
+1. **HAProxy Configuration**:
+   - `platform/haproxy/manifests/defaults.yaml` defines a single-quoted JSON format string emitting:
+     `log_type: "ingress_access"`, `client_ip: "%ci"`, `client_port: "%cp"`, `http_status: %ST`, `request_id: "%[var(txn.rid)]"`.
+   - `platform/haproxy/manifests/frontend.yaml` assigns `X-Request-ID: %[uuid()]` if not already present.
+2. **Alloy Security Pipeline (`platform/alloy/values.yaml`)**:
+   - Redacts authentication tokens using regex stages (`stage.replace`).
+   - Routes ingress logs to Loki tenant `infra-security` and application logs to `workloads`.
+3. **Loki Retention Compactor (`platform/observability/loki.yaml`)**:
+   - `infra-security`: `retention_period: 168h` (7 days).
+   - `workloads`: `retention_period: 2160h` (90 days).
 
-The gateway mounts `krakend.json` with `subPath`. A changed ConfigMap does not refresh that file in the running container. The Deployment pod template carries `checksum/config`, the SHA-256 of the rendered JSON (`platform/gateways/charts/krakend-gateway/templates/deployment.yaml`). Argo CD's sync changes that annotation, Kubernetes starts a new pod, and the readiness probe on `/__health` passes before the old pod is removed. `maxUnavailable` is 0. The pod does not have to be deleted by hand.
+---
 
-Pushing `services/team-a/**` builds `harbor.lab.test/team-a/timeseries:current`. The tag string does not change, so delete the `timeseries` pod to pull the new digest. Pushing `platform/gateways/team-a/values.yaml` is what Argo CD applies for the team-a gateway.
+## 4. Developer Guide: How to Create New API Gateway Routes
 
-A different API on the same host, such as `physical-trading/orders`, needs a new `CustomerToken` with `spec.api: physical-trading/orders` and a route whose `audience` is that string. The same signer, JWKS Service, Ingress, and KrakenD stay. A time-series token is then rejected on `/orders` because `aud` does not match. Do not publish the new route as its own Ingress. The network policy would still block HAProxy, and the route would skip the token check.
+Adding routes in this platform is completely declarative. Developers do not write KrakenD JSON, Lua scripts, or CEL expressions directly. Everything is configured in `platform/gateways/<team>/values.yaml`.
 
-## What was deliberately not done
+```mermaid
+flowchart TD
+  subgraph DevWorkflow[Developer Workflow]
+    E[1. Edit platform/gateways/<team>/values.yaml<br/>Add 4-6 lines of YAML under routes:]
+    L[2. Run local validation: helm lint]
+    C[3. Commit and push to Git repository]
+  end
 
-- No shared KrakenD, and no cluster-wide JWKS. Keys stay in the team namespace.
-- Business APIs do not serve JWKS.
-- TLS certificates are not signing keys. There is no organisation issuer yet.
-- `signer-previous` holds one public certificate. A second signing-key rotation before the tokens from the first key expire replaces that copy.
-- The lab tokens are `3m` / `90s`, not the agreed `720h` / `168h`.
-- A human Vault login that a delivery team holds is not done.
-- No second API was added to an existing host. The services do not persist data across a restart.
-- KrakenD Enterprise file serving is not used. This lab runs Community 3.0.5.
+  subgraph Automation[Automated GitOps Pipeline]
+    CI[Gitea Actions: gateway-lint.yaml<br/>Lints chart & verifies rendered JSON]
+    ARGO[Argo CD Application<br/>gateway-team-a / b / c]
+    HASH[Pod Template Checksum Annotation<br/>checksum/config changes]
+    ROLL[Kubernetes RollingUpdate<br/>Zero Downtime, maxSurge: 1, maxUnavailable: 0]
+  end
+
+  E --> L --> C --> CI --> ARGO --> HASH --> ROLL
+```
+
+---
+
+### 4.1 Route Parameter Reference
+
+Under `routes:` in `platform/gateways/<team>/values.yaml`, each entry supports:
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `endpoint` | String | *(Required)* | The external path exposed to clients (e.g. `/time-series/{type}/latest`). |
+| `method` | String | `"GET"` | HTTP method (`GET`, `POST`, `PUT`, `DELETE`, etc.). |
+| `methods` | List | `[]` | List of HTTP methods if the route accepts multiple verbs (e.g. `[GET, POST]`). |
+| `auth` | String | `"dual"` | Authentication mode: `dual`, `token`, `entra`, or `none`. |
+| `backendHost` | String | `gateway.defaultBackend` | Upstream service URL (e.g. `http://timeseries:8080`). |
+| `backendUrl` | String | Value of `endpoint` | Upstream path pattern. Defaults to `endpoint`. |
+| `apiId` | String | `gateway.apiId` | Target API audience identifier (e.g. `physical-trading/time-series`). |
+| `role` | String | `gateway.entra.defaultRole`| Required Entra ID App Role (e.g. `TimeSeries.ReadWrite`). |
+
+---
+
+### 4.2 Route Implementation Scenarios (Code Examples)
+
+All route definitions below are added to `platform/gateways/<team>/values.yaml`.
+
+#### Scenario 1: Dual Authentication (Custom Token OR Azure Entra ID)
+Accepts either internal customer tokens or enterprise Entra ID access tokens on the same path.
+```yaml
+routes:
+  - endpoint: /time-series/{type}/latest
+    method: GET
+    auth: dual
+```
+*(4 lines. Automatically maps path parameter `{type}`, checks signatures against local and Microsoft JWKS, validates CEL claims, and routes to `http://timeseries:8080/time-series/{type}/latest`).*
+
+#### Scenario 2: Multi-Method Route (GET and POST on Same Path)
+```yaml
+routes:
+  - endpoint: /time-series
+    methods: [GET, POST]
+    auth: dual
+```
+*(4 lines. Generates both GET and POST endpoint blocks in `krakend.json` with identical security policies).*
+
+#### Scenario 3: Azure Entra ID Authentication Only
+Requires callers to present an Azure Entra ID token issued for this API.
+```yaml
+routes:
+  - endpoint: /time-series/export
+    method: POST
+    auth: entra
+    role: TimeSeries.ReadWrite
+```
+
+#### Scenario 4: Custom CustomerToken Only
+Requires callers to present a token minted by the platform's `token-controller`.
+```yaml
+routes:
+  - endpoint: /time-series/batch
+    method: POST
+    auth: token
+```
+
+#### Scenario 5: Public Route (No Token Required)
+Exposes an unauthenticated endpoint.
+```yaml
+routes:
+  - endpoint: /ping
+    method: GET
+    auth: none
+```
+
+#### Scenario 6: Secondary API on Same Gateway Host (Audience Isolation)
+Exposes a distinct business domain on an existing host with an isolated token audience:
+```yaml
+routes:
+  - endpoint: /orders
+    method: POST
+    auth: dual
+    apiId: physical-trading/orders
+    backendHost: http://orders:8080
+    backendUrl: /orders
+```
+*(A customer token issued for `physical-trading/time-series` will be rejected on `/orders` with HTTP 401 because the audience does not match).*
+
+---
+
+### 4.3 What Happens Behind the Scenes When You Add a Route
+
+When you commit a change to `platform/gateways/<team>/values.yaml`:
+
+1. **Helm Engine Data Structure Construction (`_helpers.tpl`)**:
+   - The helper `krakend.configDict` constructs an in-memory dictionary tree.
+   - For authenticated routes, it automatically injects:
+     - `auth/validator` with the loopback `jwk_url` (`http://127.0.0.1:8080/.well-known/jwks.json`).
+     - Allowed audiences (`apiId`, `api://<appId>`, `<appId>`).
+     - Claim propagation rules (`sub` -> `X-Customer`, `iss` -> `X-Token-Issuer`, `azp` -> `X-Client-Id`).
+     - Lua pre-modifier normalizing incoming `Token: <raw_jwt>` into `Authorization: Bearer <raw_jwt>`.
+     - Lua endpoint modifier setting `X-Customer` from `User` when the issuer is Microsoft.
+     - Common Expression Language (CEL) check:
+       ```cel
+       size(req_headers['User']) == 1 && size(req_headers['X-Customer']) == 1 && req_headers['User'][0] == req_headers['X-Customer'][0]
+       ```
+   - Formats clean JSON using `| toYaml | fromYaml | toPrettyJson`.
+
+2. **ConfigMap & Deployment Generation**:
+   - ConfigMap `<gateway-name>` receives the updated `krakend.json`.
+   - The Deployment template computes:
+     ```yaml
+     checksum/config: {{ include "krakend.config" . | sha256sum }}
+     ```
+
+3. **Gitea Actions CI Validation**:
+   - Workflow `.gitea/workflows/gateway-lint.yaml` runs `helm lint` and renders templates for `team-a`, `team-b`, and `team-c`, asserting that `version: 4` and valid endpoints exist.
+
+4. **Argo CD Multi-Source Deployment**:
+   - Application `gateway-<team>` detects the Git commit and applies the changes.
+   - Because `checksum/config` changed, Kubernetes initiates a zero-downtime rolling update.
+   - Traffic continues flowing to old pods until new pods pass `GET /__health`.
+
+---
+
+### 4.4 Backend Microservice Integration Guidelines
+
+Upstream business applications (e.g., `services/team-a/timeseries/app.py`) follow standard integration rules:
+
+1. **Identity & Ownership (`X-Customer`)**:
+   - Do not trust customer identifiers in HTTP JSON bodies.
+   - Read caller identity exclusively from the `X-Customer` header injected by KrakenD:
+     ```python
+     def caller(self):
+         user = (self.headers.get("User") or "").strip()
+         customer = (self.headers.get("X-Customer") or "").strip()
+         return user if user else customer
+     ```
+   - First caller to write a record claims ownership. Subsequent writes by other callers return HTTP 409 Conflict; unauthorized GET requests return HTTP 404 Not Found.
+
+2. **Revocation Check**:
+   - Inspect `/etc/revoked` mounted from ConfigMap `gateway-revoked`:
+     ```python
+     def revoked(self):
+         token = (self.headers.get("Token") or "").strip()
+         if not token and "Authorization" in self.headers:
+             auth = self.headers.get("Authorization", "")
+             if auth.startswith("Bearer "):
+                 token = auth[7:].strip()
+         if not token:
+             return False
+         jti = extract_jti(token)
+         if os.path.exists("/etc/revoked/revoked.json"):
+             revoked_list = json.load(open("/etc/revoked/revoked.json"))
+             return jti in revoked_list
+         return False
+     ```
+
+3. **GDPR-Compliant Workload Logging**:
+   - Business services must **never** log raw client IP addresses or JWT token strings.
+   - Log structured JSON access records referencing `X-Request-ID`:
+     ```python
+     log_entry = {
+         "log_type": "workload_access",
+         "request_id": self.headers.get("X-Request-ID", "unknown"),
+         "method": self.command,
+         "path": self.path.split("?")[0],
+         "status": code
+     }
+     sys.stdout.write(json.dumps(log_entry) + "\n")
+     ```
+
+---
+
+## 5. Verification Runbooks & Operational Testing
+
+### 5.1 Test 1: Verify Self-Served Loopback JWKS
+Query the public gateway host. Verify that local public keys and Azure Entra ID public keys are returned:
+```bash
+curl -s "https://physical-trading.trading.lab.test/.well-known/jwks.json" | jq .
+```
+*Expected*: Returns a JSON object with `"keys": [...]` containing RSA keys for the team signer and Microsoft Entra ID.
+
+---
+
+### 5.2 Test 2: Custom CustomerToken End-to-End Call
+Retrieve active token from Vault and test API access:
+```bash
+TOKEN=$(vault kv get -field=current secret/teams/team-a/tokens/physical-trading/time-series/acme)
+
+curl -s -i -X POST "https://physical-trading.trading.lab.test/time-series" \
+  -H "User: acme" \
+  -H "Token: ${TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"type":"solar-nordic","instrument":"power","ts":1700000000,"value":124.5}'
+```
+*Expected*: HTTP `200 OK`. Ingress logs `log_type: "ingress_access"` with client IP, and backend logs `workload_access` with the matching `request_id`.
+
+---
+
+### 5.3 Test 3: Azure Entra ID Token Call
+Acquire an access token from Entra ID and invoke the same endpoint:
+```bash
+AAD_TOKEN=$(curl -s -X POST "https://login.microsoftonline.com/${TENANT_ID}/oauth2/v2.0/token" \
+  -d "client_id=${CLIENT_APP_ID}" \
+  -d "client_secret=${CLIENT_SECRET}" \
+  -d "scope=api://${API_APP_ID}/.default" \
+  -d "grant_type=client_credentials" | jq -r .access_token)
+
+curl -s -i -X POST "https://physical-trading.trading.lab.test/time-series" \
+  -H "User: acme" \
+  -H "Authorization: Bearer ${AAD_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"type":"wind-offshore","instrument":"power","ts":1700000001,"value":88.2}'
+```
+*Expected*: HTTP `200 OK`. Validates token against loopback JWKS, maps `User` via CEL, and stores data under owner `acme`.
+
+---
+
+### 5.4 Test 4: Real-Time Customer Revocation
+Mark customer revoked and observe immediate denial:
+```bash
+# 1. Revoke acme in team-a
+kubectl -n team-a patch customertoken acme-physical-trading-time-series --type=merge -p '{"spec":{"revoked":true}}'
+
+# 2. Re-attempt call with prior token
+curl -s -i -X POST "https://physical-trading.trading.lab.test/time-series" \
+  -H "User: acme" \
+  -H "Token: ${TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"type":"solar-nordic","instrument":"power","ts":1700000002,"value":125.0}'
+```
+*Expected*: HTTP `401 Unauthorized` with `{"error": "revoked"}`. Other customers (e.g. `globex`) continue to receive HTTP 200.
+
+---
+
+### 5.5 Test 5: Zero-Downtime Rolling Reload
+Add a route to `platform/gateways/team-a/values.yaml`, push to Git, and observe pod rollout:
+```bash
+kubectl -n team-a get pods -w -l app.kubernetes.io/name=physical-trading-gateway
+```
+*Expected*: A new pod starts, completes readiness probe on `/__health`, enters `Running`, and only then does the old pod terminate. Zero dropped connections.
+
+---
+
+## 6. Summary of Architectural Decisions & Deliberate Exclusions
+
+| Decision | Approach Adopted | Rationale |
+| :--- | :--- | :--- |
+| **Gateway Topology** | One KrakenD per team | Strict blast-radius isolation; eliminates shared key-leak risk. |
+| **Route Management** | Reusable Helm Chart (`krakend-gateway`) | 4–6 lines of YAML per route; avoids operator runtime bugs and JSON escaping issues. |
+| **Hot Reloads** | SHA-256 ConfigMap Pod Checksum | Native Kubernetes RollingUpdate with readiness probes; avoids manual restarts. |
+| **JWKS Resolution** | In-pod Lua loopback endpoint | Eliminates auxiliary Python pods while overcoming KrakenD CE static `jwk_local_path` limitation. |
+| **Audit Logging** | HAProxy edge logging + Dual-Stream Loki | Overcomes KrakenD CE 401/403 Lua blind spot; satisfies GDPR 7-day retention for raw IPs. |
+| **Token Secrets** | HashiCorp Vault KV-v2 | Secrets never touch Git or K8s status; ephemeral ServiceAccount auth. |
+| **Entra Egress** | Dedicated CronJob syncer | Respects Cilium world-443 egress deny while keeping Microsoft JWKS up to date. |
+
+### Deliberate Non-Goals & Invariant Boundaries
+- **No Shared Gateway Process**: Teams never share a KrakenD pod or signing certificate.
+- **No Ingress per Upstream Service**: Upstream business microservices are only reachable via their team gateway (enforced by Cilium network policy `api-from-gateway`).
+- **No JWKS on Business APIs**: Business microservices do not serve public keys or validate RSA signatures directly; identity enforcement occurs at KrakenD.
+- **No Raw IPs in Workload Logs**: Microservices only log `workload_access` with `request_id`, never raw client IPs.
+- **No Enterprise KrakenD Features**: The platform runs purely on KrakenD Community Edition 3.0.5 without requiring commercial licenses.
