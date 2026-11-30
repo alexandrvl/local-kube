@@ -64,7 +64,7 @@ flowchart TD
   subgraph Config[2. Configuration - Ansible]
     SSH[scripts/ensure-ssh-access.sh]
     INV[scripts/render-inventory.py]
-    PB[ansible-playbook -i ansible/inventory/hosts.ini ansible/site.yml]
+    PB[ansible-playbook ansible/site.yml]
     ROLES[Roles:<br/>os_baseline<br/>k3s_server<br/>k3s_agent<br/>registry_proxy<br/>kubeconfig]
   end
 
@@ -89,7 +89,7 @@ Pinned in `versions/pins.env` and `tofu/.terraform.lock.hcl`:
 - **OpenTofu**: `1.13.10` (located at `~/.local/bin/tofu`)
 - **ansible-core**: `2.22.0` (virtualenv at `~/.local/share/ansible-venv`)
 - **Multipass Provider** (`todoroff/multipass`): `2.3.1`
-- **VMware vSphere Provider** (`hashicorp/vsphere`): `2.18.0`
+- **VMware vSphere Provider** (`vmware/vsphere`): `2.18.0`
 - **Proxmox Provider** (`bpg/proxmox`): `0.124.0`
 
 ### 2.2 Core Operational Commands
@@ -135,7 +135,7 @@ Workspace: `tofu/platforms/vmware` (Module: `tofu/modules/vmware`)
 ```bash
 cd tofu/platforms/vmware
 cp terraform.tfvars.example terraform.tfvars
-# Configure: datacenter, cluster, datastore, network, template, and nodes map
+# Configure: vmware_datacenter, vmware_datastore, vmware_network, vmware_resource_pool, vmware_template, and nodes map
 export VSPHERE_USER="administrator@vsphere.local" VSPHERE_PASSWORD="..." VSPHERE_SERVER="vcenter.corp"
 tofu init && tofu apply
 python3 ../../../scripts/render-inventory.py tofu/platforms/vmware
@@ -146,13 +146,13 @@ Workspace: `tofu/platforms/proxmox` (Module: `tofu/modules/proxmox`)
 ```bash
 cd tofu/platforms/proxmox
 cp terraform.tfvars.example terraform.tfvars
-# Configure: proxmox_endpoint, target_node, datastore, bridge, template_id, and nodes map
+# Configure: proxmox_endpoint, proxmox_node_name, proxmox_datastore, proxmox_bridge, proxmox_template_id, and nodes map
 export PROXMOX_VE_API_TOKEN="user@pve!tokenid=secret"
 tofu init && tofu apply
 python3 ../../../scripts/render-inventory.py tofu/platforms/proxmox
 ```
 
-`scripts/render-inventory.py` dynamically extracts the node contract output (`name`, `role`, `ip`, `ssh_user`, `cpus`, `memory`, `disk`) and generates `ansible/inventory/hosts.ini`. The hypervisor implementation remains transparent to Ansible.
+`scripts/render-inventory.py` reads the node contract and writes `ansible/inventory/hosts.yml` with each node's IP, SSH user, and role. `ansible/ansible.cfg` points the playbook at that file. The hypervisor implementation remains transparent to Ansible.
 
 ---
 
