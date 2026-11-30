@@ -54,32 +54,33 @@ Infrastructure provisioning follows a strict separation of concerns:
 
 ```mermaid
 flowchart TD
-  subgraph Provisioning[1. VM Provisioning - OpenTofu]
-    TOFU[tofu apply]
-    VM1[(k3s-server VM)]
-    VM2[(k3s-agent VM)]
-    OUT[tofu output nodes]
+  subgraph Provisioning["1. VM Provisioning - OpenTofu"]
+    TOFU["tofu apply"]
+    VM1["k3s-server VM"]
+    VM2["k3s-agent VM"]
+    OUT["tofu output nodes"]
   end
 
-  subgraph Config[2. Configuration - Ansible]
-    SSH[scripts/ensure-ssh-access.sh]
-    INV[scripts/render-inventory.py]
-    PB[ansible-playbook ansible/site.yml]
-    ROLES[Roles:<br/>os_baseline<br/>k3s_server<br/>k3s_agent<br/>registry_proxy<br/>kubeconfig]
+  subgraph Config["2. Configuration - Ansible"]
+    SSH["scripts/ensure-ssh-access.sh"]
+    INV["scripts/render-inventory.py"]
+    PB["ansible-playbook ansible/site.yml"]
+    ROLES["os_baseline, k3s_server, k3s_agent, registry_proxy, kubeconfig"]
   end
 
-  subgraph GitOps[3. Addon Bootstrap - Argo CD]
-    ROOT[gitops/root.yaml]
-    APPS[Argo CD App-of-Apps]
+  subgraph GitOps["3. Addon Bootstrap - Argo CD"]
+    ROOT["gitops/root.yaml"]
+    APPS["Argo CD App-of-Apps"]
   end
 
-  TOFU --> VM1 & VM2
+  TOFU --> VM1
+  TOFU --> VM2
   TOFU --> OUT
   OUT --> INV
   SSH --> PB
   INV --> PB
   PB --> ROLES
-  ROLES -->|Deploys gitops/root.yaml| ROOT
+  ROLES -->|"Deploys gitops/root.yaml"| ROOT
   ROOT --> APPS
 ```
 
@@ -162,36 +163,36 @@ Networking is powered by **Cilium 1.20.5** in VXLAN mode, replacing both `kube-p
 
 ```mermaid
 flowchart TD
-  subgraph Internet[External World / Host Network]
-    CLIENT[External Client]
-    DNS_RESOLV[Local DNS 127.0.0.1:5354]
+  subgraph HostNet["External world and host network"]
+    CLIENT["External client"]
+    DNS_RESOLV["Local DNS 127.0.0.1 port 5354"]
   end
 
-  subgraph IngressLayer[Ingress Perimeter - HAProxy]
-    HAP[HAProxy DaemonSet<br/>HostPort 80/443<br/>SSL Termination via cert-manager]
+  subgraph IngressLayer["Ingress perimeter - HAProxy"]
+    HAP["HAProxy DaemonSet, host ports 80 and 443, TLS via cert-manager"]
   end
 
-  subgraph PolicyEnforcement[Cilium eBPF Host Firewall & Network Policies]
-    POL_BASE[Policy: restricted-baseline<br/>Default Deny Inter-Namespace]
-    POL_WORLD[Policy: pods-no-world-https<br/>Denies TCP 443 to Internet]
-    POL_HARBOR[Exception: harbor-proxy-upstream<br/>Harbor Allowed World TCP 443]
-    POL_ARGO[Exception: argocd-git-and-charts<br/>Argo CD Allowed Git/Helm Repos]
+  subgraph PolicyEnforcement["Cilium network policies"]
+    POL_BASE["restricted-baseline: default deny between namespaces"]
+    POL_WORLD["pods-no-world-https: deny TCP 443 to the internet"]
+    POL_HARBOR["harbor-proxy-upstream: Harbor may use world TCP 443"]
+    POL_ARGO["argocd-git-and-charts: Argo CD may reach Git and Helm repos"]
   end
 
-  subgraph ClusterServices[Internal Kubernetes Services]
-    KRD[Team KrakenD Gateways]
-    API[Backend Business Workloads]
-    HARBOR_SVC[Harbor Registry]
-    VAULT_SVC[HashiCorp Vault]
+  subgraph ClusterServices["Internal Kubernetes services"]
+    KRD["Team KrakenD gateways"]
+    API["Backend workloads"]
+    HARBOR_SVC["Harbor registry"]
+    VAULT_SVC["HashiCorp Vault"]
   end
 
-  CLIENT -->|HTTPS *.lab.test| HAP
+  CLIENT -->|"HTTPS to lab.test names"| HAP
   HAP --> POL_BASE
   POL_BASE --> KRD
   KRD --> API
-  API -.->|Blocked World HTTPS| POL_WORLD
-  HARBOR_SVC -->|Allowed Upstream Pulls| POL_HARBOR
-  POL_HARBOR -->|Pulls from DockerHub/GHCR| Internet
+  API -.->|"Blocked world HTTPS"| POL_WORLD
+  HARBOR_SVC -->|"Allowed upstream pulls"| POL_HARBOR
+  POL_HARBOR -->|"Pulls from Docker Hub and GHCR"| HostNet
 ```
 
 ### 3.1 Cilium Network Policies Matrix
@@ -226,18 +227,18 @@ The cluster enforces supply chain security through a mandatory pull-through cach
 
 ```mermaid
 flowchart LR
-  POD[Pod on k3s-agent]
-  CRI[containerd Runtime]
-  MIRROR[registries.yaml Mirror]
-  HARBOR[Harbor Registry Mirror<br/>harbor.lab.test]
-  CILIUM[Cilium Egress Firewall]
-  UPSTREAM[Public Upstream Registries<br/>DockerHub, GHCR, Quay, MCR]
+  POD["Pod on k3s-agent"]
+  CRI["containerd runtime"]
+  MIRROR["registries.yaml mirror"]
+  HARBOR["Harbor mirror harbor.lab.test"]
+  CILIUM["Cilium egress firewall"]
+  UPSTREAM["Docker Hub, GHCR, Quay, MCR"]
 
-  POD -->|crictl pull docker.io/library/nginx| CRI
-  CRI -->|Rewrites to mirror| MIRROR
-  MIRROR -->|Fetches from cache| HARBOR
-  HARBOR -->|Cache Miss: Egress TCP 443| CILIUM
-  CILIUM -->|Allowed via harbor-proxy-upstream| UPSTREAM
+  POD -->|"crictl pull docker.io/library/nginx"| CRI
+  CRI -->|"Rewrites to mirror"| MIRROR
+  MIRROR -->|"Fetches from cache"| HARBOR
+  HARBOR -->|"Cache miss, egress TCP 443"| CILIUM
+  CILIUM -->|"Allowed via harbor-proxy-upstream"| UPSTREAM
 ```
 
 1. **Transparent containerd Mirroring**:
@@ -261,23 +262,23 @@ HashiCorp Vault (server 2.2.2, chart 0.34.1) runs as an in-cluster stateful serv
 
 ```mermaid
 flowchart TD
-  subgraph VaultArchitecture[Vault Architecture]
-    V0[Vault Server: vault-0<br/>k3s-server / PVC 1Gi]
-    POST[postStart Hook: vault-unseal Secret]
-    KV[KV-v2 Engine: secret/]
-    AUTH[Kubernetes Auth Engine]
+  subgraph VaultArchitecture["Vault architecture"]
+    V0["vault-0 on k3s-server, PVC 1Gi"]
+    POST["postStart hook reads vault-unseal"]
+    KV["KV-v2 engine secret/"]
+    AUTH["Kubernetes auth engine"]
   end
 
-  subgraph Workloads[Workload Consumers]
-    CTL[token-controller<br/>Projected SA Token]
-    SIDECAR[Vault Agent Sidecar Injector<br/>vault.hashicorp.com/agent-inject]
+  subgraph Workloads["Workload consumers"]
+    CTL["token-controller with projected SA token"]
+    SIDECAR["Vault Agent injector"]
   end
 
-  POST -->|Automated Unseal| V0
-  AUTH -->|Validates ServiceAccount Tokens| V0
-  CTL -->|POST /v1/auth/kubernetes/login| AUTH
-  CTL -->|Manages Tokens: secret/teams/<team>/tokens/...| KV
-  SIDECAR -->|Renders Secrets to /vault/secrets/...| KV
+  POST -->|"Automated unseal"| V0
+  AUTH -->|"Validates ServiceAccount tokens"| V0
+  CTL -->|"POST /v1/auth/kubernetes/login"| AUTH
+  CTL -->|"Manages secret/teams/TEAM/tokens"| KV
+  SIDECAR -->|"Renders files under /vault/secrets"| KV
 ```
 
 - **Deployment & High Availability**: Runs as `vault-0` pinned to `k3s-server` using local-path PVC `data-vault-0` (1Gi).
@@ -300,32 +301,33 @@ The platform observability stack implements a specialized **Dual-Stream, Multi-T
 
 ```mermaid
 flowchart TD
-  subgraph Ingestion[1. Ingress & Perimeter Capture]
-    CLIENT[External Client Request]
-    HAP[HAProxy Ingress DaemonSet<br/>• Captures Raw Client IP %ci & Port %cp<br/>• Generates X-Request-ID %[uuid()]<br/>• Emits JSON to stdout]
+  subgraph Ingestion["1. Ingress and perimeter capture"]
+    CLIENT["External client request"]
+    HAP["HAProxy logs client IP and port, sets X-Request-ID, emits JSON"]
   end
 
-  subgraph Routing[2. Alloy Pipeline & Redaction Engine]
-    ALLOY[Grafana Alloy Pipeline]
-    RED[stage.replace:<br/>Redacts Bearer & Token JWTs CWE-532]
-    MATCH_ING[stage.match namespace='ingress'<br/>Tenant: infra-security]
-    MATCH_APP[stage.match namespace!='ingress'<br/>Tenant: workloads]
+  subgraph Routing["2. Alloy pipeline and redaction"]
+    ALLOY["Grafana Alloy pipeline"]
+    RED["stage.replace redacts Bearer and Token JWTs"]
+    MATCH_ING["namespace ingress goes to tenant infra-security"]
+    MATCH_APP["other namespaces go to tenant workloads"]
   end
 
-  subgraph Storage[3. Multi-Tenant Loki Storage & Retention]
-    LOKI_INFRA[(Loki Tenant: infra-security<br/>• Raw Client IPs & TLS Telemetry<br/>• Retention: 7 DAYS / 168h Compactor Purge<br/>• Restricted to SecOps / SOC)]
-    LOKI_WORK[(Loki Tenant: workloads<br/>• Application Logs & workload_access<br/>• Masked IPs / No PII<br/>• Retention: 90 DAYS / 2160h<br/>• Accessible to Developers)]
+  subgraph Storage["3. Multi-tenant Loki storage and retention"]
+    LOKI_INFRA["infra-security: raw client IPs, 168h, SecOps only"]
+    LOKI_WORK["workloads: app logs, no raw IPs, 2160h, developers"]
   end
 
-  subgraph Consumption[4. Segregated Grafana Visualization]
-    GRAF_INFRA[Datasource: Loki Infra & Security<br/>uid: loki-infra]
-    GRAF_WORK[Datasource: Loki Default<br/>uid: loki]
+  subgraph Consumption["4. Segregated Grafana visualization"]
+    GRAF_INFRA["Datasource Loki Infra and Security, uid loki-infra"]
+    GRAF_WORK["Datasource Loki, uid loki"]
   end
 
   CLIENT --> HAP
   HAP --> ALLOY
   ALLOY --> RED
-  RED --> MATCH_ING & MATCH_APP
+  RED --> MATCH_ING
+  RED --> MATCH_APP
   MATCH_ING --> LOKI_INFRA
   MATCH_APP --> LOKI_WORK
   LOKI_INFRA --> GRAF_INFRA

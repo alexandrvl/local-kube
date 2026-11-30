@@ -104,55 +104,55 @@ The cluster routes all incoming external traffic through HAProxy Ingress, which 
 
 ```mermaid
 flowchart TD
-  subgraph External[External Clients]
-    C1[Internal Client / Trading Partner]
-    C2[Azure Entra ID Enterprise Client]
+  subgraph External["External clients"]
+    C1["Internal client or trading partner"]
+    C2["Azure Entra ID enterprise client"]
   end
 
-  subgraph Perimeter[Perimeter Layer - ingress namespace]
-    HAP[HAProxy Ingress Controller<br/>• TLS Termination<br/>• Emits JSON Access Logs with Raw Client IP<br/>• Generates X-Request-ID]
+  subgraph Perimeter["Perimeter layer, ingress namespace"]
+    HAP["HAProxy: TLS, JSON access logs with raw client IP, X-Request-ID"]
   end
 
-  subgraph TeamA[Team A Namespace - team-a]
-    GWA[KrakenD Gateway<br/>physical-trading-gateway<br/>Port 8080]
-    APIA[Timeseries API<br/>timeseries:8080]
-    CTLA[Token Controller<br/>token-controller]
-    CMA[gateway-jwks<br/>ConfigMap]
-    REVA[gateway-revoked<br/>ConfigMap]
+  subgraph TeamA["Team A namespace team-a"]
+    GWA["KrakenD physical-trading-gateway port 8080"]
+    APIA["Timeseries API timeseries port 8080"]
+    CTLA["token-controller"]
+    CMA["ConfigMap gateway-jwks"]
+    REVA["ConfigMap gateway-revoked"]
   end
 
-  subgraph TeamB[Team B Namespace - team-b]
-    GWB[KrakenD Gateway<br/>energy-prices-gateway<br/>Port 8080]
-    APIB[Prices API<br/>prices:8080]
-    CTLB[Token Controller]
+  subgraph TeamB["Team B namespace team-b"]
+    GWB["KrakenD energy-prices-gateway port 8080"]
+    APIB["Prices API prices port 8080"]
+    CTLB["Token controller"]
   end
 
-  subgraph TeamC[Team C Namespace - team-c]
-    GWC[KrakenD Gateway<br/>customers-gateway<br/>Port 8080]
-    APIC[Customers API<br/>customers-api:8080]
-    CTLC[Token Controller]
+  subgraph TeamC["Team C namespace team-c"]
+    GWC["KrakenD customers-gateway port 8080"]
+    APIC["Customers API customers-api port 8080"]
+    CTLC["Token controller"]
   end
 
-  subgraph PlatformInfra[Platform Infrastructure]
-    VAULT[(HashiCorp Vault<br/>secret/teams/<team>/...)]
-    CERT[cert-manager<br/>ClusterIssuer: platform-ca]
-    CRON[CronJob sync-entra-jwks<br/>kube-system]
-    LOKI[(Loki Multi-Tenant<br/>infra-security / workloads)]
+  subgraph PlatformInfra["Platform infrastructure"]
+    VAULT["Vault secret/teams/TEAM/tokens"]
+    CERT["cert-manager ClusterIssuer platform-ca"]
+    CRON["CronJob sync-entra-jwks in kube-system"]
+    LOKI["Loki tenants infra-security and workloads"]
   end
 
-  C1 -->|HTTPS Host: physical-trading.trading.lab.test| HAP
-  C2 -->|HTTPS Host: physical-trading.trading.lab.test| HAP
-  HAP -->|HTTP Route Host: physical-trading...| GWA
-  HAP -->|HTTP Route Host: energy-prices...| GWB
-  HAP -->|HTTP Route Host: customers...| GWC
+  C1 -->|"HTTPS physical-trading.trading.lab.test"| HAP
+  C2 -->|"HTTPS physical-trading.trading.lab.test"| HAP
+  HAP -->|"Host physical-trading"| GWA
+  HAP -->|"Host energy-prices"| GWB
+  HAP -->|"Host customers"| GWC
 
-  GWA -->|Validates Token via Loopback| CMA
-  GWA -->|Forwards Valid Request| APIA
-  CTLA -->|Stores Minted Tokens| VAULT
-  CTLA -->|Updates Public JWKS| CMA
-  CTLA -->|Updates Revocation List| REVA
-  CRON -->|Syncs Microsoft JWKS| GWA
-  HAP -.->|Raw IP Logs (7d TTL)| LOKI
+  GWA -->|"Validates token via loopback"| CMA
+  GWA -->|"Forwards valid request"| APIA
+  CTLA -->|"Stores minted tokens"| VAULT
+  CTLA -->|"Updates public JWKS"| CMA
+  CTLA -->|"Updates revocation list"| REVA
+  CRON -->|"Syncs Microsoft JWKS"| GWA
+  HAP -.->|"Raw IP logs, 7 day TTL"| LOKI
 ```
 
 ### Team Routing Directory
@@ -176,22 +176,22 @@ sequenceDiagram
   participant H as HAProxy Ingress
   participant K as KrakenD Gateway
   participant L as Lua Loopback JWKS
-  participant B as Backend API (timeseries)
-  participant R as /etc/revoked ConfigMap
+  participant B as Backend API
+  participant R as Revoked ConfigMap
 
-  C->>H: POST /time-series (User: acme, Token: eyJ...)
-  Note over H: Logs raw client IP to infra-security<br/>Mints X-Request-ID: uuid
+  C->>H: POST /time-series with User acme and Token
+  Note over H: Log raw client IP to infra-security and mint X-Request-ID
   H->>K: Forward with X-Request-ID
-  Note over K: Normalizes Token to Bearer
-  K->>L: GET http://127.0.0.1:8080/.well-known/jwks.json (if cache expired)
-  L-->>K: Returns merged keyset (local RSA + Entra ID)
-  Note over K: Validates RS256 signature, aud, exp<br/>Extracts sub -> X-Customer<br/>Runs CEL: User == X-Customer
-  K->>B: Forward POST /time-series (X-Customer: acme, X-Request-ID)
+  Note over K: Normalize Token header to Bearer
+  K->>L: GET loopback /.well-known/jwks.json when cache expired
+  L-->>K: Return merged keyset, local RSA plus Entra ID
+  Note over K: Validate RS256, aud, and exp. Set X-Customer from sub. Require User equals X-Customer
+  K->>B: Forward POST /time-series with X-Customer acme and X-Request-ID
   B->>R: Verify jti is not in /etc/revoked
-  Note over B: Executes business logic<br/>Checks data ownership
-  B-->>K: HTTP 200 OK {"status": "success"}
-  K-->>H: HTTP 200 OK
-  H-->>C: HTTP 200 OK
+  Note over B: Run business logic and check data ownership
+  B-->>K: HTTP 200
+  K-->>H: HTTP 200
+  H-->>C: HTTP 200
 ```
 
 ---
@@ -239,24 +239,24 @@ Azure Entra ID provides enterprise identity for machine-to-machine (M2M) API con
 
 ```mermaid
 flowchart LR
-  subgraph Azure[Microsoft Entra ID Cloud]
-    RES[Resource API Registration<br/>Physical Trading API<br/>URI: api://859328fd...<br/>Role: TimeSeries.ReadWrite]
-    CLI[Client App Registration<br/>Client - Acme Corp<br/>Holds Client Secret]
-    TOKEN_EP[v2.0 Token Endpoint<br/>login.microsoftonline.com]
+  subgraph Azure["Microsoft Entra ID cloud"]
+    RES["Resource API Physical Trading API, role TimeSeries.ReadWrite"]
+    CLI["Client app Acme Corp, holds client secret"]
+    TOKEN_EP["v2.0 token endpoint login.microsoftonline.com"]
   end
 
-  subgraph K8sCluster[Local Kubernetes Cluster]
-    CRON[CronJob sync-entra-jwks<br/>kube-system]
-    CM[ConfigMap entra-id-jwks<br/>Mounted at /etc/entra-jwks]
-    KRD[KrakenD Gateway<br/>team-a]
+  subgraph K8sCluster["Local Kubernetes cluster"]
+    CRON["CronJob sync-entra-jwks in kube-system"]
+    CM["ConfigMap entra-id-jwks mounted at /etc/entra-jwks"]
+    KRD["KrakenD gateway team-a"]
   end
 
-  CLI -->|1. POST oauth2/v2.0/token<br/>scope: api://<UUID>/.default| TOKEN_EP
-  TOKEN_EP -->|2. Issues Bearer JWT<br/>roles: ['TimeSeries.ReadWrite']| CLI
-  CLI -->|3. HTTPS API Request<br/>Authorization: Bearer <JWT>| KRD
-  CRON -->|Periodic GET /discovery/v2.0/keys| TOKEN_EP
-  CRON -->|Writes keys.json| CM
-  CM -.->|Kubelet Volume Mount| KRD
+  CLI -->|"1. POST oauth2/v2.0/token, scope api://APP/.default"| TOKEN_EP
+  TOKEN_EP -->|"2. Bearer JWT with role TimeSeries.ReadWrite"| CLI
+  CLI -->|"3. HTTPS request, Authorization Bearer"| KRD
+  CRON -->|"Periodic GET discovery/v2.0/keys"| TOKEN_EP
+  CRON -->|"Writes keys.json"| CM
+  CM -.->|"Kubelet volume mount"| KRD
 ```
 
 1. **Dual App Registration Model**:
@@ -326,36 +326,36 @@ The token controller is a Kubernetes-native reconciliation daemon running in eac
 
 ```mermaid
 flowchart TD
-  subgraph Kubernetes[Kubernetes API]
-    CRD[CustomerToken Custom Resource]
-    W[Watch Thread /api/.../customertokens?watch=true]
-    CM[ConfigMap gateway-jwks]
-    REV[ConfigMap gateway-revoked]
+  subgraph Kubernetes["Kubernetes API"]
+    CRD["CustomerToken custom resource"]
+    W["Watch customertokens"]
+    CM["ConfigMap gateway-jwks"]
+    REV["ConfigMap gateway-revoked"]
   end
 
-  subgraph Controller[token-controller Daemon]
-    Q[Priority Work Queue]
-    RECON[reconcile_token]
-    SIGN[sign_token - RSA 2048 RS256]
-    CACHE[(In-Process ReadCache)]
+  subgraph Controller["token-controller"]
+    Q["Priority work queue"]
+    RECON["reconcile_token"]
+    SIGN["sign_token RSA 2048 RS256"]
+    CACHE["In-process read cache"]
   end
 
-  subgraph Storage[Secure Backing Stores]
-    VAULT[(Vault KV-v2<br/>secret/teams/<team>/...)]
-    CERT[(cert-manager Signer Secret)]
+  subgraph Storage["Secure backing stores"]
+    VAULT["Vault KV-v2 secret/teams/TEAM"]
+    CERT["cert-manager signer secret"]
   end
 
-  CRD -->|Watch Event| W
-  W -->|Enqueues Name| Q
-  Q -->|De-queues at expiresAt - overlap| RECON
-  RECON -->|Reads Signer Cert| CACHE
-  CACHE -.->|Cache Miss| CERT
-  RECON -->|Checks Active Token| VAULT
-  RECON -->|Mints New Token| SIGN
-  SIGN -->|Writes current & previous| VAULT
-  SIGN -->|Updates Status: jti, kid, exp| CRD
-  SIGN -->|Publishes Public Keys| CM
-  RECON -->|If spec.revoked=true| REV
+  CRD -->|"Watch event"| W
+  W -->|"Enqueue name"| Q
+  Q -->|"Wake at expiresAt minus overlap"| RECON
+  RECON -->|"Read signer cert"| CACHE
+  CACHE -.->|"Cache miss"| CERT
+  RECON -->|"Check active token"| VAULT
+  RECON -->|"Mint new token"| SIGN
+  SIGN -->|"Write current and previous"| VAULT
+  SIGN -->|"Update status jti, kid, exp"| CRD
+  SIGN -->|"Publish public keys"| CM
+  RECON -->|"If spec.revoked is true"| REV
 ```
 
 1. **Event-Driven Watch Loop**:
@@ -422,22 +422,22 @@ We resolve this without auxiliary microservices or pod restarts:
 sequenceDiagram
   autonumber
   participant O as Platform Operator
-  participant CRD as CustomerToken (acme)
+  participant CRD as CustomerToken acme
   participant CTL as token-controller
   participant V as Vault
-  participant CM as ConfigMap gateway-revoked
-  participant API as Backend Service (timeseries)
+  participant CM as gateway-revoked
+  participant API as Backend Service
   participant C as Revoked Client
 
-  O->>CRD: Set spec.revoked: true
-  CRD->>CTL: Watch Event (Update)
+  O->>CRD: Set spec.revoked true
+  CRD->>CTL: Watch event, update
   CTL->>V: Delete current and previous token strings
-  CTL->>CM: Add jti to gateway-revoked ConfigMap
-  CTL->>CRD: Set status.revoked: true
-  Note over CM,API: Kubelet syncs /etc/revoked mount into API pod (~60s)
-  C->>API: POST /time-series (Sends revoked JWT)
-  Note over API: Extracts jti from forwarded Token header<br/>Checks /etc/revoked
-  API-->>C: HTTP 401 Unauthorized {"error": "revoked"}
+  CTL->>CM: Add jti to gateway-revoked
+  CTL->>CRD: Set status.revoked true
+  Note over CM,API: Kubelet syncs /etc/revoked into the API pod within about 60s
+  C->>API: POST /time-series with the revoked JWT
+  Note over API: Read jti from the forwarded Token header and check /etc/revoked
+  API-->>C: HTTP 401 revoked
 ```
 
 1. **Declarative Trigger**: Set `spec.revoked: true` on `CustomerToken`.
@@ -502,17 +502,17 @@ Adding routes in this platform is completely declarative. Developers do not writ
 
 ```mermaid
 flowchart TD
-  subgraph DevWorkflow[Developer Workflow]
-    E[1. Edit platform/gateways/<team>/values.yaml<br/>Add 4-6 lines of YAML under routes:]
-    L[2. Run local validation: helm lint]
-    C[3. Commit and push to Git repository]
+  subgraph DevWorkflow["Developer workflow"]
+    E["1. Edit platform/gateways/TEAM/values.yaml, add a route"]
+    L["2. Run helm lint"]
+    C["3. Commit and push"]
   end
 
-  subgraph Automation[Automated GitOps Pipeline]
-    CI[Gitea Actions: gateway-lint.yaml<br/>Lints chart & verifies rendered JSON]
-    ARGO[Argo CD Application<br/>gateway-team-a / b / c]
-    HASH[Pod Template Checksum Annotation<br/>checksum/config changes]
-    ROLL[Kubernetes RollingUpdate<br/>Zero Downtime, maxSurge: 1, maxUnavailable: 0]
+  subgraph Automation["Automated GitOps pipeline"]
+    CI["Gitea Actions gateway-lint.yaml lints the chart and rendered JSON"]
+    ARGO["Argo CD apps gateway-team-a, b, and c"]
+    HASH["Pod annotation checksum/config changes"]
+    ROLL["RollingUpdate, maxSurge 1, maxUnavailable 0"]
   end
 
   E --> L --> C --> CI --> ARGO --> HASH --> ROLL
