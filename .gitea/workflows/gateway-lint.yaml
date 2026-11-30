@@ -22,19 +22,27 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
-          apk add --no-cache git ca-certificates python3
+          apk add --no-cache git ca-certificates python3 curl tar
           cp /opt/lab-ca.crt /usr/local/share/ca-certificates/lab-platform-ca.crt
           update-ca-certificates
+          # The runner publishes the host Docker socket. A nested "docker run -v $PWD"
+          # mounts that path on the host, where this checkout does not exist.
+          case "$(uname -m)" in
+            x86_64) helm_arch=amd64 ;;
+            aarch64) helm_arch=arm64 ;;
+            *) echo "unsupported arch $(uname -m)"; exit 1 ;;
+          esac
+          curl -fsSL -o /tmp/helm.tgz "https://get.helm.sh/helm-v3.16.4-linux-${helm_arch}.tar.gz"
+          tar -C /tmp -xzf /tmp/helm.tgz
+          HELM="/tmp/linux-${helm_arch}/helm"
           git -c http.sslCAInfo=/opt/lab-ca.crt clone \
             "https://x-access-token:${GITHUB_TOKEN}@gitea.lab.test/labadmin/local-kubenrtetes.git" src
           cd src
           git checkout "$GITHUB_SHA"
-          docker run --rm -v "$PWD":/work -w /work docker.io/alpine/helm:3.16.4 \
-            lint platform/gateways/charts/krakend-gateway
+          "$HELM" lint platform/gateways/charts/krakend-gateway
           for team in team-a team-b team-c; do
             echo "==> Rendering ${team}"
-            docker run --rm -v "$PWD":/work -w /work docker.io/alpine/helm:3.16.4 \
-              template test platform/gateways/charts/krakend-gateway \
+            "$HELM" template test platform/gateways/charts/krakend-gateway \
               -n "$team" \
               -f "platform/gateways/${team}/values.yaml" > "/tmp/${team}.yaml"
             python3 - "$team" "/tmp/${team}.yaml" <<'PY'
@@ -58,6 +66,10 @@ jobs:
               cfg = json.loads("\n".join(body))
               assert cfg["version"] == 4, "invalid version"
               assert len(cfg["endpoints"]) >= 1, "missing endpoints"
+              for ep in cfg["endpoints"]:
+                  headers = ep.get("input_headers")
+                  if headers is not None and "X-Request-ID" not in headers:
+                      raise SystemExit(f"{team} {ep.get('endpoint')} dropped X-Request-ID")
               print(f"SUCCESS: valid KrakenD JSON rendered for {team} ({len(cfg['endpoints'])} endpoints)")
               found = True
           if not found:
