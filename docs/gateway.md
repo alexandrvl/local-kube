@@ -14,12 +14,12 @@ The operator summary stays in `docs/k3s-platform-overview.md`. This file is the 
 | `CustomerToken` schema | `platform/gateways/crd.yaml` |
 | Argo CD Application `gateways` | `gitops/apps/gateways.yaml` |
 | Signing, Vault write, JWKS ConfigMap | `services/controller/controller.py` |
-| JWKS reader, one image for every team | `services/jwks/app.py` |
+| JWKS reader | KrakenD Lua on `GET /.well-known/jwks.json` in each gateway ConfigMap |
 | Time-series ownership | `services/team-a/timeseries/app.py` |
 | Price ownership | `services/team-b/prices/app.py` |
 | Customer-record ownership | `services/team-c/customers/app.py` |
 | Image builds | `.gitea/workflows/` |
-| API and JWKS reachable only from the team gateway | `platform/network/policies.yaml` |
+| API reachable only from the team gateway, Entra key sync | `platform/network/policies.yaml`, `platform/network/entra-jwks.yaml` |
 | CA `lab-platform-ca` | `platform/issuers/issuers.yaml` |
 
 ## What a call goes through
@@ -32,27 +32,22 @@ flowchart LR
   hap --> gwa[KrakenD team-a]
   hap --> gwb[KrakenD team-b]
   hap --> gwc[KrakenD team-c]
-  gwa --> jwksa[jwks]
-  gwb --> jwksb[jwks]
-  gwc --> jwksc[jwks]
   gwa --> apia[timeseries]
   gwb --> apib[prices]
   gwc --> apic[customers-api]
 ```
 
-Each `jwks` box is a Service in that team's namespace. The three boxes run one image, `harbor.lab.test/lab/jwks:current`. They do not share a pod or a key.
+Each gateway reads its own `gateway-jwks` ConfigMap. There is no JWKS Service. The three gateways do not share a pod or a signing key.
 
 ```mermaid
 sequenceDiagram
   participant C as Customer
   participant H as HAProxy
   participant K as KrakenD
-  participant J as jwks
   participant S as timeseries
   C->>H: POST /time-series, User and Token
   H->>K: host physical-trading.trading.lab.test
-  K->>J: GET /.well-known/jwks.json, only if the 60s cache is cold
-  J-->>K: public keys
+  K->>K: GET 127.0.0.1 /.well-known/jwks.json, only if the 60s cache is cold
   K->>K: check signature, aud, iss, then set X-Customer from sub
   K->>S: POST /time-series, X-Customer
   S-->>C: 200, 404, or 409
@@ -70,12 +65,11 @@ flowchart TB
   cert[signer Secret]
   vault[Vault current and previous]
   cm[ConfigMap gateway-jwks]
-  jwks[jwks Service]
   krd[KrakenD]
   git --> argo --> ctl
   cert --> ctl
   ctl --> vault
-  ctl --> cm --> jwks --> krd
+  ctl --> cm --> krd
 ```
 
 `status` on the `CustomerToken` gets `jti`, `kid`, and expiry. The token string stops at Vault. Token rotation does not change the ConfigMap, so both token strings verify without a KrakenD restart.
@@ -102,17 +96,17 @@ On 27 November 2026 at 08:50 Europe/Tallinn the three `token-controller` pods we
 
 ## Public keys
 
-Each team has one signing certificate and one JWKS document. The controller reads the signer Secret and writes ConfigMap `gateway-jwks` in that namespace (`publish_jwks` in `services/controller/controller.py`). The document is not in Git. The `jwks` Deployment mounts it at `/etc/jwks` as a directory, `optional: true`, so the pod can start before the first write. `services/jwks/app.py` opens that file on every `GET /.well-known/jwks.json` and returns `{"keys":[]}` when the file is missing. Kubelet refreshes the directory when the ConfigMap changes, so a new key is visible on the next request without restarting the JWKS pod.
+Each team has one signing certificate and one JWKS document. The controller reads the signer Secret and writes ConfigMap `gateway-jwks` in that namespace (`publish_jwks` in `services/controller/controller.py`). The document is not in Git. The gateway mounts it at `/etc/jwks` as a directory, `optional: true`, so the pod can start before the first write. `jwks.lua` in the gateway ConfigMap opens that file on every `GET /.well-known/jwks.json`, merges `/etc/entra-jwks/keys.json` when it is present, and returns `{"keys":[]}` when both files are missing. Kubelet refreshes the directory when the ConfigMap changes. KrakenD reads the file again when `cache_duration` expires or a `kid` is not in memory, so a new key is visible without restarting the gateway.
 
 The public URL is the gateway host, with no token:
 
 `https://<gateway-host>/.well-known/jwks.json`
 
-That route has no `auth/validator`. Its backend is `http://jwks:8080`. KrakenD's own check uses the same URL as `jwk_url`, with `cache: true` and `cache_duration: 60`, and `disable_jwk_security: true` because the hop is cluster HTTP. A team pod cannot open TCP 443 to the world, and it cannot call back through the public Ingress.
+That route has no `auth/validator`. Lua reads the files in `modifier/lua-proxy` `post` and replaces the backend body. `custom_error` in this KrakenD release sets the status and leaves the HTTP body empty, so it is not used. KrakenD's own check uses `jwk_url` `http://127.0.0.1:8080/.well-known/jwks.json`, with `cache: true` and `cache_duration: 60`, and `disable_jwk_security: true` because the hop is loopback HTTP. A team pod cannot open TCP 443 to the world. `CronJob/sync-entra-jwks` in `kube-system` is the pod allowed to fetch `https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys`. It writes ConfigMap `entra-id-jwks` in `team-a`, `team-b`, and `team-c`.
 
-`CiliumNetworkPolicy/jwks-from-gateway` selects pods labeled `app.kubernetes.io/component: jwks` and allows ingress only from `component: gateway`. HAProxy cannot reach the JWKS pod. The same shape, `api-from-gateway`, covers the business API. A new business API does not mount `gateway-jwks` and does not grow a key route. It adds a KrakenD endpoint whose `jwk_url` is the team Service it already has.
+`api-from-gateway` still covers the business API. A new business API does not mount `gateway-jwks` and does not grow a key route. It adds a KrakenD endpoint whose `jwk_url` is the same loopback URL.
 
-Community KrakenD 3.0.5 cannot replace this reader. `jwk_local_path` is loaded once at process start (`os.ReadFile` in `krakend-jose`) and is not read again, so a directory mount of the ConfigMap would not pick up a new key until the gateway process restarts. `backend/static-filesystem` would serve a file that changes, and it is Enterprise. This lab runs `docker.io/library/krakend:3.0.5`.
+`jwk_local_path` is loaded once at process start (`os.ReadFile` in `krakend-jose`) and is not read again, so the gateway does not point `jwk_local_path` at the ConfigMap. `backend/static-filesystem` is Enterprise. This lab runs `docker.io/library/krakend:3.0.5` and serves the file with `modifier/lua-endpoint`.
 
 `kid` is the SHA-256 of the certificate's Subject Public Key Info, base64url, without padding (`kid_of`). The controller keeps the public certificate it last read in Secret `signer-observed`. That Secret holds `tls.crt` only. The private key stays in the cert-manager Secret. On a `CustomerToken` watch event, and again on the resync, `retain_signer` compares the `kid` of the cached `signer-observed` with the signer Secret. When they differ, the saved certificate is written to `signer-previous` before `signer-observed` is replaced. JWKS then contains both public keys. `signer-previous` is deleted once no `CustomerToken` in the namespace still names that `kid` on `status` or `status.previous` with an `expiresAt` in the future. One previous certificate is kept. A second rotation before those tokens expire replaces it. A signer renewal that happens while the cache is warm is picked up on the next resync.
 
@@ -126,7 +120,7 @@ The domain is the hostname suffix. `trading.lab.test` groups the two trading API
 
 Argo CD Application `gateways` syncs `platform/gateways` from `main` (`gitops/apps/gateways.yaml`). The namespaces are on the objects. There is not a separate Git repository per team.
 
-A later API on an existing host, such as `physical-trading/orders`, is another route and another `CustomerToken` on the team-a gateway. It keeps this KrakenD, this signer, and this JWKS Service. It does not share tokens with time series. That second API is not built.
+A later API on an existing host, such as `physical-trading/orders`, is another route and another `CustomerToken` on the team-a gateway. It keeps this KrakenD and this signer. It does not share tokens with time series. That second API is not built.
 
 ## Hosts and names
 
@@ -140,11 +134,11 @@ The API id is `spec.api` on the `CustomerToken` and the `aud` claim. The slash l
 
 The same customer on both trading APIs has two objects and two tokens. Globex has the same pair, plus the two customer-API tokens in team-c.
 
-Team C's Service is `customers-api` so it is not the same name as the Ingress. KrakenD calls `http://customers-api:8080`, `http://timeseries:8080`, and `http://prices:8080`. The key Service in every namespace is `http://jwks:8080`.
+Team C's Service is `customers-api` so it is not the same name as the Ingress. KrakenD calls `http://customers-api:8080`, `http://timeseries:8080`, and `http://prices:8080`. Public keys are served by that team's KrakenD, not by a separate Service.
 
 ## User, Token, and X-Customer
 
-Callers send `User` (the customer id) and `Token` (the raw JWT, not `Bearer`). KrakenD reads it with `auth_header_name: Token`. The block is ConfigMap `physical-trading-gateway`, key `krakend.json`, in `platform/gateways/team-a.yaml`. Team B and team C repeat it with their own audience, issuer, and business host. The `jwk_url` is `http://jwks:8080/.well-known/jwks.json` in all three.
+Callers send `User` (the customer id) and `Token` (the raw JWT, not `Bearer`). Team B and team C read that header with `auth_header_name: Token`. Team A copies `Token` onto `Authorization: Bearer` in the service Lua middleware, which runs before `auth/validator`, and also accepts a client that already sent `Authorization`. The block is ConfigMap `physical-trading-gateway`, key `krakend.json`, in `platform/gateways/team-a.yaml`. Team A omits `issuer` and checks it in a CEL expression that mentions only `JWT`. A second expression checks `req_headers` and does not mention `JWT`. KrakenD compiles an expression that contains both names twice, and the JWT pass has no headers, so one expression cannot see both. The same `/time-series` route accepts a `CustomerToken` or an Entra access token whose `aud` is `physical-trading/time-series`, `api://859328fd-204a-49e5-8ff4-0a952b1b4222`, or the bare application id. An Entra token must carry `roles` containing `TimeSeries.ReadWrite`. After validation, Lua copies `User` into `X-Customer` when the issuer is Entra, so the header check and the service see the customer id. The client id and secret for that test app are in Vault at `secret/teams/team-a/entra/physical-trading`. The `jwk_url` is `http://127.0.0.1:8080/.well-known/jwks.json` in all three.
 
 | Claim | Value |
 | --- | --- |
@@ -213,17 +207,16 @@ Gitea Actions builds the images on `main`. The runner is the host container `git
 
 | Image | Harbor name | Workflow |
 | --- | --- | --- |
-| JWKS | `harbor.lab.test/lab/jwks:current` | `.gitea/workflows/jwks.yaml` |
 | Time series | `harbor.lab.test/team-a/timeseries:current` | `.gitea/workflows/team-a.yaml` |
 | Prices | `harbor.lab.test/team-b/prices:current` | `.gitea/workflows/team-b.yaml` |
 | Customers | `harbor.lab.test/team-c/customers:current` | `.gitea/workflows/team-c.yaml` |
 | Controller | `harbor.lab.test/lab/token-controller:current` | `.gitea/workflows/controller.yaml` |
 
-One JWKS image is deployed in all three namespaces. The controller image is in the same Harbor project. Projects `team-a`, `team-b`, and `team-c` are private.
+The controller image is in the Harbor project `lab`. Projects `team-a`, `team-b`, and `team-c` are private.
 
 Dockerfiles start `FROM harbor.lab.test/dockerhub/library/python:3.12-slim` because a pod cannot open world TCP 443. The final stage is uid 65532. KrakenD is `docker.io/library/krakend:3.0.5`. containerd rewrites `docker.io` to the Harbor `dockerhub` project. The gateway runs as uid 1000 because that image's default user is root. The KrakenD document's `version` is 4. Version 3 is rejected by this release.
 
-The gateway, the JWKS service, the business API, and the controller set `nodeSelector` `kubernetes.io/hostname: k3s-agent`.
+The gateway, the business API, and the controller set `nodeSelector` `kubernetes.io/hostname: k3s-agent`.
 
 ## Add a route
 
@@ -237,7 +230,7 @@ Token: <the current JWT for physical-trading/time-series>
 ```
 
 1. Ingress `physical-trading` already sends every path to Service `physical-trading-gateway`.
-2. KrakenD checks the JWT against `http://jwks:8080/.well-known/jwks.json`, requires `aud` `physical-trading/time-series`, writes `sub` into `X-Customer`, and requires `User` to equal that value.
+2. KrakenD checks the JWT against `http://127.0.0.1:8080/.well-known/jwks.json`, requires `aud` `physical-trading/time-series` (or the Entra application id on this host), writes `sub` into `X-Customer`, and requires `User` to equal that value for a team-issued token.
 3. It forwards to `http://timeseries:8080/time-series/intraday-power/latest`. `api-from-gateway` already allows that.
 4. The handler reads `X-Customer` and returns the last point or 404.
 
@@ -271,8 +264,7 @@ Add this object to the `endpoints` array. It is the existing GET block with the 
   "extra_config": {
     "auth/validator": {
       "alg": "RS256",
-      "auth_header_name": "Token",
-      "jwk_url": "http://jwks:8080/.well-known/jwks.json",
+      "jwk_url": "http://127.0.0.1:8080/.well-known/jwks.json",
       "disable_jwk_security": true,
       "cache": true,
       "cache_duration": 60,
@@ -300,7 +292,7 @@ Add this object to the `endpoints` array. It is the existing GET block with the 
 
 `endpoint` and `url_pattern` both contain `{type}`. KrakenD substitutes that parameter into the backend URL. The gateway mounts `krakend.json` with `subPath`, so the gateway pod has to be recreated after the ConfigMap changes.
 
-Pushing `services/team-a/**` builds `harbor.lab.test/team-a/timeseries:current`. The tag string does not change, so delete the `timeseries` pod to pull the new digest. Pushing `platform/gateways/team-a.yaml` is what Argo CD applies. Delete the `physical-trading-gateway` pod so it remounts `krakend.json`. The JWKS image is not rebuilt for this route.
+Pushing `services/team-a/**` builds `harbor.lab.test/team-a/timeseries:current`. The tag string does not change, so delete the `timeseries` pod to pull the new digest. Pushing `platform/gateways/team-a.yaml` is what Argo CD applies. Delete the `physical-trading-gateway` pod so it remounts `krakend.json`.
 
 A different API on the same host, such as `physical-trading/orders`, needs a new `CustomerToken` with `spec.api: physical-trading/orders` and a route whose `audience` is that string. The same signer, JWKS Service, Ingress, and KrakenD stay. A time-series token is then rejected on `/orders` because `aud` does not match. Do not publish the new route as its own Ingress. The network policy would still block HAProxy, and the route would skip the token check.
 

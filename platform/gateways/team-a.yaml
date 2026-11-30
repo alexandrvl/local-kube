@@ -134,96 +134,70 @@ spec:
       port: 8080
       targetPort: http
 ---
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: jwks
-  namespace: team-a
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app.kubernetes.io/name: jwks
-  template:
-    metadata:
-      labels:
-        app.kubernetes.io/name: jwks
-        app.kubernetes.io/component: jwks
-    spec:
-      serviceAccountName: team-a
-      nodeSelector:
-        kubernetes.io/hostname: k3s-agent
-      imagePullSecrets:
-        - name: harbor-pull
-      containers:
-        - name: jwks
-          image: harbor.lab.test/lab/jwks:current
-          imagePullPolicy: Always
-          ports:
-            - name: http
-              containerPort: 8080
-          readinessProbe:
-            httpGet:
-              path: /healthz
-              port: http
-            initialDelaySeconds: 2
-          resources:
-            requests:
-              cpu: 10m
-              memory: 32Mi
-            limits:
-              memory: 64Mi
-          securityContext:
-            runAsNonRoot: true
-            runAsUser: 65532
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
-          volumeMounts:
-            - name: jwks
-              mountPath: /etc/jwks
-              readOnly: true
-      volumes:
-        - name: jwks
-          configMap:
-            name: gateway-jwks
-            optional: true
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: jwks
-  namespace: team-a
-spec:
-  selector:
-    app.kubernetes.io/name: jwks
-  ports:
-    - name: http
-      port: 8080
-      targetPort: http
----
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: physical-trading-gateway
   namespace: team-a
 data:
+  jwks.lua: |
+    local function read_keys(path)
+      local f = io.open(path, "r")
+      if not f then
+        return nil
+      end
+      local content = f:read("*a")
+      f:close()
+      if not content or content == "" then
+        return nil
+      end
+      content = content:gsub("%s+", "")
+      local inner = content:match('"keys":%[(.*)%]')
+      if inner and inner:match("%S") then
+        return inner
+      end
+      return nil
+    end
+
+    function merged_jwks()
+      local local_keys = read_keys("/etc/jwks/jwks.json")
+      local entra_keys = read_keys("/etc/entra-jwks/keys.json")
+      if local_keys and entra_keys then
+        return '{"keys":[' .. local_keys .. "," .. entra_keys .. "]}"
+      elseif local_keys then
+        return '{"keys":[' .. local_keys .. "]}"
+      elseif entra_keys then
+        return '{"keys":[' .. entra_keys .. "]}"
+      end
+      return '{"keys":[]}'
+    end
   krakend.json: |
     {
       "version": 4,
       "name": "physical-trading",
       "port": 8080,
       "timeout": "5s",
+      "extra_config": {
+        "modifier/lua-endpoint": {
+          "pre": "local c = ctx.load(); local tok = c:headers('Token'); local auth = c:headers('Authorization'); if tok ~= nil and tok ~= '' and (auth == nil or auth == '') then c:headers('Authorization', 'Bearer ' .. tok) end;"
+        }
+      },
       "endpoints": [
         {
           "endpoint": "/.well-known/jwks.json",
           "method": "GET",
           "output_encoding": "no-op",
+          "extra_config": {
+            "modifier/lua-proxy": {
+              "sources": ["/etc/krakend/jwks.lua"],
+              "allow_open_libs": true,
+              "post": "local r = response.load(); local body = merged_jwks(); r:body(body); r:statusCode(200); r:headers('Content-Type', 'application/json'); r:headers('Content-Length', tostring(#body)); r:isComplete(true)"
+            }
+          },
           "backend": [
             {
-              "url_pattern": "/.well-known/jwks.json",
-              "host": ["http://jwks:8080"],
+              "url_pattern": "/__health",
+              "host": ["http://127.0.0.1:8080"],
               "encoding": "no-op"
             }
           ]
@@ -231,24 +205,37 @@ data:
         {
           "endpoint": "/time-series",
           "method": "POST",
-          "input_headers": ["User", "X-Customer", "Token"],
+          "input_headers": ["User", "X-Customer", "Token", "Authorization"],
           "output_encoding": "no-op",
           "extra_config": {
             "auth/validator": {
               "alg": "RS256",
-              "auth_header_name": "Token",
-              "jwk_url": "http://jwks:8080/.well-known/jwks.json",
+              "jwk_url": "http://127.0.0.1:8080/.well-known/jwks.json",
               "disable_jwk_security": true,
               "cache": true,
               "cache_duration": 60,
-              "audience": ["physical-trading/time-series"],
-              "issuer": "https://physical-trading.trading.lab.test",
-              "propagate_claims": [["sub", "X-Customer"]],
+              "audience": [
+                "physical-trading/time-series",
+                "api://859328fd-204a-49e5-8ff4-0a952b1b4222",
+                "859328fd-204a-49e5-8ff4-0a952b1b4222"
+              ],
+              "propagate_claims": [
+                ["sub", "X-Customer"],
+                ["iss", "X-Token-Issuer"],
+                ["azp", "X-Client-Id"],
+                ["appid", "X-Client-Id-v1"]
+              ],
               "failed_jwk_key_cooldown": "10s"
+            },
+            "modifier/lua-endpoint": {
+              "pre": "local c = ctx.load(); local iss = c:headers('X-Token-Issuer'); if iss == 'https://login.microsoftonline.com/96018357-a530-41bf-9249-6ef99e0c0e96/v2.0' or iss == 'https://sts.windows.net/96018357-a530-41bf-9249-6ef99e0c0e96/' then local user = c:headers('User'); if user ~= nil and user ~= '' then c:headers('X-Customer', user) end end;"
             },
             "validation/cel": [
               {
                 "check_expr": "size(req_headers['User']) == 1 && size(req_headers['X-Customer']) == 1 && req_headers['User'][0] == req_headers['X-Customer'][0]"
+              },
+              {
+                "check_expr": "JWT.iss == 'https://physical-trading.trading.lab.test' || ((JWT.iss == 'https://login.microsoftonline.com/96018357-a530-41bf-9249-6ef99e0c0e96/v2.0' || JWT.iss == 'https://sts.windows.net/96018357-a530-41bf-9249-6ef99e0c0e96/') && has(JWT.roles) && 'TimeSeries.ReadWrite' in JWT.roles)"
               }
             ]
           },
@@ -264,24 +251,37 @@ data:
         {
           "endpoint": "/time-series/{type}",
           "method": "GET",
-          "input_headers": ["User", "X-Customer", "Token"],
+          "input_headers": ["User", "X-Customer", "Token", "Authorization"],
           "output_encoding": "no-op",
           "extra_config": {
             "auth/validator": {
               "alg": "RS256",
-              "auth_header_name": "Token",
-              "jwk_url": "http://jwks:8080/.well-known/jwks.json",
+              "jwk_url": "http://127.0.0.1:8080/.well-known/jwks.json",
               "disable_jwk_security": true,
               "cache": true,
               "cache_duration": 60,
-              "audience": ["physical-trading/time-series"],
-              "issuer": "https://physical-trading.trading.lab.test",
-              "propagate_claims": [["sub", "X-Customer"]],
+              "audience": [
+                "physical-trading/time-series",
+                "api://859328fd-204a-49e5-8ff4-0a952b1b4222",
+                "859328fd-204a-49e5-8ff4-0a952b1b4222"
+              ],
+              "propagate_claims": [
+                ["sub", "X-Customer"],
+                ["iss", "X-Token-Issuer"],
+                ["azp", "X-Client-Id"],
+                ["appid", "X-Client-Id-v1"]
+              ],
               "failed_jwk_key_cooldown": "10s"
+            },
+            "modifier/lua-endpoint": {
+              "pre": "local c = ctx.load(); local iss = c:headers('X-Token-Issuer'); if iss == 'https://login.microsoftonline.com/96018357-a530-41bf-9249-6ef99e0c0e96/v2.0' or iss == 'https://sts.windows.net/96018357-a530-41bf-9249-6ef99e0c0e96/' then local user = c:headers('User'); if user ~= nil and user ~= '' then c:headers('X-Customer', user) end end;"
             },
             "validation/cel": [
               {
                 "check_expr": "size(req_headers['User']) == 1 && size(req_headers['X-Customer']) == 1 && req_headers['User'][0] == req_headers['X-Customer'][0]"
+              },
+              {
+                "check_expr": "JWT.iss == 'https://physical-trading.trading.lab.test' || ((JWT.iss == 'https://login.microsoftonline.com/96018357-a530-41bf-9249-6ef99e0c0e96/v2.0' || JWT.iss == 'https://sts.windows.net/96018357-a530-41bf-9249-6ef99e0c0e96/') && has(JWT.roles) && 'TimeSeries.ReadWrite' in JWT.roles)"
               }
             ]
           },
@@ -347,10 +347,28 @@ spec:
               mountPath: /etc/krakend/krakend.json
               subPath: krakend.json
               readOnly: true
+            - name: config
+              mountPath: /etc/krakend/jwks.lua
+              subPath: jwks.lua
+              readOnly: true
+            - name: local-jwks
+              mountPath: /etc/jwks
+              readOnly: true
+            - name: entra-jwks
+              mountPath: /etc/entra-jwks
+              readOnly: true
       volumes:
         - name: config
           configMap:
             name: physical-trading-gateway
+        - name: local-jwks
+          configMap:
+            name: gateway-jwks
+            optional: true
+        - name: entra-jwks
+          configMap:
+            name: entra-id-jwks
+            optional: true
 ---
 apiVersion: v1
 kind: Service

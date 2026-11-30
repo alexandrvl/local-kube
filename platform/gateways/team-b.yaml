@@ -134,81 +134,43 @@ spec:
       port: 8080
       targetPort: http
 ---
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: jwks
-  namespace: team-b
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app.kubernetes.io/name: jwks
-  template:
-    metadata:
-      labels:
-        app.kubernetes.io/name: jwks
-        app.kubernetes.io/component: jwks
-    spec:
-      serviceAccountName: team-b
-      nodeSelector:
-        kubernetes.io/hostname: k3s-agent
-      imagePullSecrets:
-        - name: harbor-pull
-      containers:
-        - name: jwks
-          image: harbor.lab.test/lab/jwks:current
-          imagePullPolicy: Always
-          ports:
-            - name: http
-              containerPort: 8080
-          readinessProbe:
-            httpGet:
-              path: /healthz
-              port: http
-            initialDelaySeconds: 2
-          resources:
-            requests:
-              cpu: 10m
-              memory: 32Mi
-            limits:
-              memory: 64Mi
-          securityContext:
-            runAsNonRoot: true
-            runAsUser: 65532
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
-          volumeMounts:
-            - name: jwks
-              mountPath: /etc/jwks
-              readOnly: true
-      volumes:
-        - name: jwks
-          configMap:
-            name: gateway-jwks
-            optional: true
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: jwks
-  namespace: team-b
-spec:
-  selector:
-    app.kubernetes.io/name: jwks
-  ports:
-    - name: http
-      port: 8080
-      targetPort: http
----
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: energy-prices-gateway
   namespace: team-b
 data:
+  jwks.lua: |
+    local function read_keys(path)
+      local f = io.open(path, "r")
+      if not f then
+        return nil
+      end
+      local content = f:read("*a")
+      f:close()
+      if not content or content == "" then
+        return nil
+      end
+      content = content:gsub("%s+", "")
+      local inner = content:match('"keys":%[(.*)%]')
+      if inner and inner:match("%S") then
+        return inner
+      end
+      return nil
+    end
+
+    function merged_jwks()
+      local local_keys = read_keys("/etc/jwks/jwks.json")
+      local entra_keys = read_keys("/etc/entra-jwks/keys.json")
+      if local_keys and entra_keys then
+        return '{"keys":[' .. local_keys .. "," .. entra_keys .. "]}"
+      elseif local_keys then
+        return '{"keys":[' .. local_keys .. "]}"
+      elseif entra_keys then
+        return '{"keys":[' .. entra_keys .. "]}"
+      end
+      return '{"keys":[]}'
+    end
   krakend.json: |
     {
       "version": 4,
@@ -220,10 +182,17 @@ data:
           "endpoint": "/.well-known/jwks.json",
           "method": "GET",
           "output_encoding": "no-op",
+          "extra_config": {
+            "modifier/lua-proxy": {
+              "sources": ["/etc/krakend/jwks.lua"],
+              "allow_open_libs": true,
+              "post": "local r = response.load(); local body = merged_jwks(); r:body(body); r:statusCode(200); r:headers('Content-Type', 'application/json'); r:headers('Content-Length', tostring(#body)); r:isComplete(true)"
+            }
+          },
           "backend": [
             {
-              "url_pattern": "/.well-known/jwks.json",
-              "host": ["http://jwks:8080"],
+              "url_pattern": "/__health",
+              "host": ["http://127.0.0.1:8080"],
               "encoding": "no-op"
             }
           ]
@@ -237,7 +206,7 @@ data:
             "auth/validator": {
               "alg": "RS256",
               "auth_header_name": "Token",
-              "jwk_url": "http://jwks:8080/.well-known/jwks.json",
+              "jwk_url": "http://127.0.0.1:8080/.well-known/jwks.json",
               "disable_jwk_security": true,
               "cache": true,
               "cache_duration": 60,
@@ -270,7 +239,7 @@ data:
             "auth/validator": {
               "alg": "RS256",
               "auth_header_name": "Token",
-              "jwk_url": "http://jwks:8080/.well-known/jwks.json",
+              "jwk_url": "http://127.0.0.1:8080/.well-known/jwks.json",
               "disable_jwk_security": true,
               "cache": true,
               "cache_duration": 60,
@@ -347,10 +316,28 @@ spec:
               mountPath: /etc/krakend/krakend.json
               subPath: krakend.json
               readOnly: true
+            - name: config
+              mountPath: /etc/krakend/jwks.lua
+              subPath: jwks.lua
+              readOnly: true
+            - name: local-jwks
+              mountPath: /etc/jwks
+              readOnly: true
+            - name: entra-jwks
+              mountPath: /etc/entra-jwks
+              readOnly: true
       volumes:
         - name: config
           configMap:
             name: energy-prices-gateway
+        - name: local-jwks
+          configMap:
+            name: gateway-jwks
+            optional: true
+        - name: entra-jwks
+          configMap:
+            name: entra-id-jwks
+            optional: true
 ---
 apiVersion: v1
 kind: Service

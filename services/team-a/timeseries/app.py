@@ -14,7 +14,10 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def caller(self):
-        return (self.headers.get("X-Customer") or "").strip()
+        # Gateway CEL already checked User against the CRD subject or an Entra app role.
+        user = (self.headers.get("User") or "").strip()
+        customer = (self.headers.get("X-Customer") or "").strip()
+        return user if user else customer
 
     def send_json(self, code, body):
         raw = json.dumps(body).encode()
@@ -24,8 +27,17 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def raw_token(self):
+        token = (self.headers.get("Token") or "").strip()
+        if token:
+            return token
+        auth = (self.headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
+        return ""
+
     def revoked(self):
-        token = self.headers.get("Token") or ""
+        token = self.raw_token()
         parts = token.split(".")
         if len(parts) < 2:
             return False

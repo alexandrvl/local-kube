@@ -255,7 +255,28 @@ spec:
         values:
           - harbor
           - argocd
+      - key: k8s:app.kubernetes.io/name
+        operator: NotIn
+        values:
+          - entra-jwks-syncer
   egressDeny:
+    - toEntities:
+        - world
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: entra-jwks-syncer-egress
+spec:
+  description: The Entra JWKS syncer may fetch Microsoft signing keys. restricted-baseline denies every other egress, and pods-no-world-https does not select this pod.
+  endpointSelector:
+    matchLabels:
+      k8s:app.kubernetes.io/name: entra-jwks-syncer
+  egress:
     - toEntities:
         - world
       toPorts:
@@ -671,93 +692,6 @@ spec:
   endpointSelector:
     matchLabels:
       app.kubernetes.io/component: api
-  ingress:
-    - fromEndpoints:
-        - matchLabels:
-            app.kubernetes.io/component: gateway
-  ingressDeny:
-    - fromEndpoints:
-        - matchLabels:
-            k8s:io.kubernetes.pod.namespace: ingress
-    - fromEndpoints:
-        - matchExpressions:
-            - key: k8s:app.kubernetes.io/component
-              operator: NotIn
-              values:
-                - gateway
-    - fromEndpoints:
-        - matchExpressions:
-            - key: k8s:app.kubernetes.io/component
-              operator: DoesNotExist
----
-apiVersion: cilium.io/v2
-kind: CiliumNetworkPolicy
-metadata:
-  name: jwks-from-gateway
-  namespace: team-a
-spec:
-  description: The team JWKS service accepts calls from its KrakenD only.
-  endpointSelector:
-    matchLabels:
-      app.kubernetes.io/component: jwks
-  ingress:
-    - fromEndpoints:
-        - matchLabels:
-            app.kubernetes.io/component: gateway
-  ingressDeny:
-    - fromEndpoints:
-        - matchLabels:
-            k8s:io.kubernetes.pod.namespace: ingress
-    - fromEndpoints:
-        - matchExpressions:
-            - key: k8s:app.kubernetes.io/component
-              operator: NotIn
-              values:
-                - gateway
-    - fromEndpoints:
-        - matchExpressions:
-            - key: k8s:app.kubernetes.io/component
-              operator: DoesNotExist
----
-apiVersion: cilium.io/v2
-kind: CiliumNetworkPolicy
-metadata:
-  name: jwks-from-gateway
-  namespace: team-b
-spec:
-  description: The team JWKS service accepts calls from its KrakenD only.
-  endpointSelector:
-    matchLabels:
-      app.kubernetes.io/component: jwks
-  ingress:
-    - fromEndpoints:
-        - matchLabels:
-            app.kubernetes.io/component: gateway
-  ingressDeny:
-    - fromEndpoints:
-        - matchLabels:
-            k8s:io.kubernetes.pod.namespace: ingress
-    - fromEndpoints:
-        - matchExpressions:
-            - key: k8s:app.kubernetes.io/component
-              operator: NotIn
-              values:
-                - gateway
-    - fromEndpoints:
-        - matchExpressions:
-            - key: k8s:app.kubernetes.io/component
-              operator: DoesNotExist
----
-apiVersion: cilium.io/v2
-kind: CiliumNetworkPolicy
-metadata:
-  name: jwks-from-gateway
-  namespace: team-c
-spec:
-  description: The team JWKS service accepts calls from its KrakenD only.
-  endpointSelector:
-    matchLabels:
-      app.kubernetes.io/component: jwks
   ingress:
     - fromEndpoints:
         - matchLabels:
