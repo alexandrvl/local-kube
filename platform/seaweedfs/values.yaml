@@ -1,0 +1,17 @@
+# One operator replica, sized for the two-node lab.
+# Webhooks stay off: certgen pulls registry.k8s.io, and nodes cannot open
+# public TCP 443. The dashboard and CSI controller are not part of this install.
+webhook:
+  enabled: false
+grafanaDashboard:
+  enabled: false
+csiDriver:
+  enabled: false
+replicaCount: 1
+resources:
+  requests:
+    cpu: 10m
+    memory: 32Mi
+  limits:
+    cpu: 100m
+    memory: 128Mi

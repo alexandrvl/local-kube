@@ -1,0 +1,55 @@
+apiVersion: seaweed.seaweedfs.com/v1
+kind: Seaweed
+metadata:
+  name: seaweed
+  namespace: seaweedfs
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  image: chrislusf/seaweedfs:4.56
+  imagePullPolicy: IfNotPresent
+  volumeServerDiskCount: 1
+  master:
+    replicas: 1
+    volumeSizeLimitMB: 32
+    defaultReplication: "000"
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+  volume:
+    kind: StatefulSet
+    replicas: 1
+    storageClassName: local-path
+    maxVolumeCounts: 8
+    requests:
+      storage: 128Mi
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+  filer:
+    replicas: 1
+    iam: true
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+    config: |
+      [leveldb2]
+      enabled = true
+      dir = "/tmp/filerldb2"
+  s3:
+    replicas: 1
+    iam: true
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
