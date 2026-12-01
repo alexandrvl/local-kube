@@ -1,15 +1,31 @@
-# Backup Vault paths
+# Backups
 
-Values are stubs. Do not put a real SAS URL or S3 keys in git.
+Cluster-wide values live in `platform/backups/settings.yaml` (`ConfigMap` `backup-settings`): S3 endpoint and region, backup and controller images, default schedule and mode, job resources, and the Vault mount and role. Moving this to another cluster means editing that file. The Azure container is the first path segment of each team's `sas_url`, so it is not a cluster setting.
 
-The cluster Vault is KV v2 at `secret/`. The Vault CLI path omits `/data/`. The Vault agent injector and the TeamBackup fields use the data path.
+A team file only names the team and its buckets. The controller fills the rest from `backup-settings`. Set a field on the team only when it differs.
 
-| What | CLI path | Injector / CR path | Keys |
+```yaml
+apiVersion: backup.lab.test/v1alpha1
+kind: TeamBackup
+metadata:
+  name: analytics
+  namespace: backups
+spec:
+  buckets:
+    - name: warehouse
+    - name: raw
+```
+
+Vault paths follow `<vaultMount>/teams/<team>/...` on the CLI and `<vaultMount>/data/teams/<team>/...` in the injector. With `vaultMount: secret` that is:
+
+| What | CLI path | Injector path | Keys |
 |---|---|---|---|
 | Azure container SAS | `secret/teams/<team>/azure-blob` | `secret/data/teams/<team>/azure-blob` | `sas_url` |
 | Bucket S3 keys | `secret/teams/<team>/s3/<bucket>` | `secret/data/teams/<team>/s3/<bucket>` | `access_key`, `secret_key` |
 
-Example team `analytics`, buckets `warehouse` and `raw`:
+Override with `spec.azure.vaultPath` or `spec.buckets[].s3VaultPath` when a team does not use that layout. Values are stubs or real secrets in Vault. Do not put a SAS URL or S3 keys in git.
+
+The Vault CLI path omits `/data/`. Example team `analytics`, buckets `warehouse` and `raw`:
 
 ```
 secret/teams/analytics/azure-blob

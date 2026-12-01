@@ -2,6 +2,8 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: teambackups.backup.lab.test
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
 spec:
   group: backup.lab.test
   scope: Namespaced
@@ -23,39 +25,44 @@ spec:
           properties:
             spec:
               type: object
-              required: [schedule, s3Endpoint, azure, buckets]
+              required: [buckets]
               properties:
                 schedule:
                   type: string
+                  description: Overrides backup-settings schedule for this team.
                 mode:
                   type: string
                   enum: [full, incremental]
                   default: incremental
                 s3Endpoint:
                   type: string
+                  description: Overrides backup-settings s3Endpoint for this team.
                 s3Region:
                   type: string
                   default: us-east-1
                 azure:
                   type: object
-                  required: [vaultPath]
                   properties:
                     vaultPath:
                       type: string
-                      description: KV v2 data path, for example secret/data/teams/analytics/azure-blob.
+                      description: >
+                        KV v2 data path for sas_url. When omitted, the controller uses
+                        <vaultMount>/data/teams/<team>/azure-blob from backup-settings.
                 buckets:
                   type: array
                   minItems: 1
                   items:
                     type: object
-                    required: [name, s3VaultPath]
+                    required: [name]
                     properties:
                       name:
                         type: string
                         pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
                       s3VaultPath:
                         type: string
-                        description: KV v2 data path with access_key and secret_key.
+                        description: >
+                          KV v2 data path with access_key and secret_key. When omitted,
+                          the controller uses <vaultMount>/data/teams/<team>/s3/<bucket>.
                 resources:
                   type: object
                   properties:
@@ -85,6 +92,8 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: restorerequests.backup.lab.test
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
 spec:
   group: backup.lab.test
   scope: Namespaced

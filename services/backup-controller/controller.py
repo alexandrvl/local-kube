@@ -23,8 +23,19 @@ CA = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 TOKEN = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 NS_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 GROUP = "backup.lab.test/v1alpha1"
-IMAGE = os.environ.get("BACKUP_IMAGE", "harbor.lab.test/lab/s3-backup:current")
+SETTINGS = "backup-settings"
 INTERVAL = int(os.environ.get("RESYNC_SECONDS", "15"))
+REQUIRED_SETTINGS = (
+    "s3Endpoint",
+    "schedule",
+    "backupImage",
+    "controllerImage",
+    "vaultRole",
+    "cpuRequest",
+    "memoryRequest",
+    "cpuLimit",
+    "memoryLimit",
+)
 CTX = None
 
 
@@ -83,6 +94,54 @@ def owner(obj):
     }
 
 
+def vault_data_path(mount, *parts):
+    """KV v2 data path. mount is the Vault mount, usually secret."""
+    root = (mount or "secret").strip("/")
+    return "/".join([root, "data", *parts])
+
+
+def load_settings():
+    status, body = kube("GET", f"/api/v1/namespaces/{namespace()}/configmaps/{SETTINGS}")
+    if status != 200:
+        raise RuntimeError(f"configmap {SETTINGS} failed: {status} {body}")
+    data = body.get("data") or {}
+    missing = [key for key in REQUIRED_SETTINGS if not str(data.get(key) or "").strip()]
+    if missing:
+        raise RuntimeError("backup-settings missing " + ", ".join(missing))
+    return data
+
+
+def effective_spec(team_obj, settings):
+    """Fill cluster defaults. A value on the team wins. Vault paths follow the convention."""
+    spec = json.loads(json.dumps(team_obj.get("spec") or {}))
+    team = team_obj["metadata"]["name"]
+    mount = settings.get("vaultMount") or "secret"
+    spec["schedule"] = spec.get("schedule") or settings["schedule"]
+    spec["mode"] = spec.get("mode") or settings.get("mode") or "incremental"
+    spec["s3Endpoint"] = spec.get("s3Endpoint") or settings["s3Endpoint"]
+    spec["s3Region"] = spec.get("s3Region") or settings.get("s3Region") or "us-east-1"
+    azure = spec.get("azure") or {}
+    azure["vaultPath"] = azure.get("vaultPath") or vault_data_path(mount, "teams", team, "azure-blob")
+    spec["azure"] = azure
+    resources = spec.get("resources") or {}
+    requests = dict(resources.get("requests") or {})
+    limits = dict(resources.get("limits") or {})
+    requests["cpu"] = requests.get("cpu") or settings["cpuRequest"]
+    requests["memory"] = requests.get("memory") or settings["memoryRequest"]
+    limits["cpu"] = limits.get("cpu") or settings["cpuLimit"]
+    limits["memory"] = limits.get("memory") or settings["memoryLimit"]
+    spec["resources"] = {"requests": requests, "limits": limits}
+    buckets = []
+    for bucket in spec.get("buckets") or []:
+        item = dict(bucket)
+        item["s3VaultPath"] = item.get("s3VaultPath") or vault_data_path(mount, "teams", team, "s3", item["name"])
+        buckets.append(item)
+    spec["buckets"] = buckets
+    spec["backupImage"] = settings["backupImage"]
+    spec["vaultRole"] = settings["vaultRole"]
+    return spec
+
+
 def resources_of(spec):
     resources = spec.get("resources") or {}
     return {
@@ -127,7 +186,7 @@ def pod_template(team, spec, bucket, mode, extra_env):
             "annotations": {
                 "vault.hashicorp.com/agent-inject": "true",
                 "vault.hashicorp.com/agent-pre-populate-only": "true",
-                "vault.hashicorp.com/role": "backups",
+                "vault.hashicorp.com/role": spec["vaultRole"],
                 "vault.hashicorp.com/agent-inject-secret-azure": azure,
                 "vault.hashicorp.com/agent-inject-perms-azure": "0644",
                 "vault.hashicorp.com/agent-inject-template-azure": vault_template(azure, "sas_url"),
@@ -145,7 +204,7 @@ def pod_template(team, spec, bucket, mode, extra_env):
             "containers": [
                 {
                     "name": "backup",
-                    "image": IMAGE,
+                    "image": spec["backupImage"],
                     "imagePullPolicy": "IfNotPresent",
                     "env": env,
                     "resources": resources_of(spec),
@@ -206,8 +265,7 @@ def patch_status(plural, name, status_body):
         return exc.code
 
 
-def cronjob_for(team_obj, bucket):
-    spec = team_obj["spec"]
+def cronjob_for(team_obj, spec, bucket):
     team = team_obj["metadata"]["name"]
     name = f"backup-{team}-{bucket['name']}"
     desired = {
@@ -298,7 +356,7 @@ def restore_env(spec):
     return extra
 
 
-def job_for(request):
+def job_for(request, settings):
     spec = request["spec"]
     team = spec["team"]
     bucket_name = spec["bucket"]
@@ -316,6 +374,12 @@ def job_for(request):
             break
     if bucket is None:
         raise RuntimeError(f"bucket {bucket_name} is not on TeamBackup {team}")
+    team_spec = effective_spec(backup, settings)
+    bucket = None
+    for item in team_spec.get("buckets", []):
+        if item["name"] == bucket_name:
+            bucket = item
+            break
     extra = restore_env(spec)
     name = f"restore-{request['metadata']['name']}"
     return {
@@ -335,17 +399,18 @@ def job_for(request):
         "spec": {
             "backoffLimit": 1,
             "ttlSecondsAfterFinished": 86400,
-            "template": pod_template(team, backup["spec"], bucket, "restore", extra),
+            "template": pod_template(team, team_spec, bucket, "restore", extra),
         },
     }
 
 
-def reconcile_backups():
+def reconcile_backups(settings):
     desired_names = set()
     for team in items("TeamBackup"):
         names = []
-        for bucket in team["spec"].get("buckets", []):
-            desired = cronjob_for(team, bucket)
+        spec = effective_spec(team, settings)
+        for bucket in spec.get("buckets", []):
+            desired = cronjob_for(team, spec, bucket)
             name = desired["metadata"]["name"]
             desired_names.add(name)
             names.append(name)
@@ -369,7 +434,7 @@ def reconcile_backups():
         log(f"deleted cronjob {name}: {code} {detail if code not in (200, 202) else ''}")
 
 
-def reconcile_restores():
+def reconcile_restores(settings):
     for request in items("RestoreRequest"):
         spec = request.get("spec") or {}
         name = request["metadata"]["name"]
@@ -381,19 +446,20 @@ def reconcile_restores():
             continue
         if status.get("jobName"):
             continue
-        desired = job_for(request)
+        desired = job_for(request, settings)
         job_name = desired["metadata"]["name"]
         apply_object(f"/apis/batch/v1/namespaces/{namespace()}/jobs/{job_name}", desired)
         patch_status("restorerequests", name, {"phase": "Running", "jobName": job_name})
 
 
 def reconcile():
-    reconcile_backups()
-    reconcile_restores()
+    settings = load_settings()
+    reconcile_backups(settings)
+    reconcile_restores(settings)
 
 
 def main():
-    log(f"backup controller watching {namespace()} image={IMAGE}")
+    log(f"backup controller watching {namespace()} settings={SETTINGS}")
     while True:
         try:
             reconcile()

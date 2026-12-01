@@ -3,21 +3,9 @@ kind: TeamBackup
 metadata:
   name: analytics
   namespace: backups
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
 spec:
-  schedule: "0 2 * * *"
-  mode: incremental
-  s3Endpoint: http://seaweed-s3.seaweedfs.svc:8333
-  azure:
-    vaultPath: secret/data/teams/analytics/azure-blob
   buckets:
     - name: warehouse
-      s3VaultPath: secret/data/teams/analytics/s3/warehouse
     - name: raw
-      s3VaultPath: secret/data/teams/analytics/s3/raw
-  resources:
-    requests:
-      cpu: 10m
-      memory: 64Mi
-    limits:
-      cpu: 200m
-      memory: 256Mi

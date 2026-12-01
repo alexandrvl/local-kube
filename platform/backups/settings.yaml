@@ -1,0 +1,24 @@
+# Cluster-wide backup settings. Change this file when the solution moves
+# to another cluster. A team manifest only names the team and its buckets.
+# The Azure container is the first path segment of each team's sas_url,
+# so it is not set here.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backup-settings
+  namespace: backups
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+data:
+  s3Endpoint: http://seaweed-s3.seaweedfs.svc:8333
+  s3Region: us-east-1
+  schedule: "0 2 * * *"
+  mode: incremental
+  backupImage: harbor.lab.test/lab/s3-backup:current
+  controllerImage: harbor.lab.test/lab/backup-controller:current
+  vaultMount: secret
+  vaultRole: backups
+  cpuRequest: 10m
+  memoryRequest: 64Mi
+  cpuLimit: 200m
+  memoryLimit: 256Mi
