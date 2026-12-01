@@ -1,5 +1,7 @@
 # Backups
 
+Teams: [Using backups](../../docs/backups/using-backups.md). Design: [Backup design](../../docs/backups/design.md).
+
 Cluster-wide values live in `platform/backups/settings.yaml` (`ConfigMap` `backup-settings`): S3 endpoint and region, backup and controller images, default schedule and mode, job resources, and the Vault mount and role. Moving this to another cluster means editing that file. The Azure container is the first path segment of each team's `sas_url`, so it is not a cluster setting.
 
 A team file only names the team and its buckets. The controller fills the rest from `backup-settings`. Set a field on the team only when it differs.
