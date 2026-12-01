@@ -23,7 +23,7 @@ spec:
     kind: StatefulSet
     replicas: 1
     storageClassName: local-path
-    maxVolumeCounts: 8
+    maxVolumeCounts: 9
     requests:
       storage: 128Mi
       cpu: 10m
