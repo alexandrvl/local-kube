@@ -12,6 +12,7 @@ back. list shows archive timestamps.
 """
 
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -21,6 +22,9 @@ from urllib.parse import urlparse
 TRANSFERS = "4"
 CHECKERS = "8"
 CHUNK = "16M"
+TIMESTAMP_RE = re.compile(r"^\d{8}_\d{6}$")
+BUCKET_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 def log(message):
@@ -57,6 +61,48 @@ def container_name(sas_url):
 
 def stamp():
     return datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+
+
+def restore_path_error(path):
+    """Return an error for an empty or unsafe destination, else None.
+
+    The first segment is the destination bucket. Later segments are a prefix.
+    """
+    if path is None:
+        return None
+    if not isinstance(path, str) or path.strip() == "" or path != path.strip():
+        return "restore path is empty"
+    if len(path) > 1024 or "\\" in path:
+        return "restore path is unsafe"
+    parts = path.split("/")
+    if any(part == "" or part in (".", "..") for part in parts):
+        return "restore path is unsafe"
+    bucket, prefixes = parts[0], parts[1:]
+    if len(bucket) > 63 or not BUCKET_RE.fullmatch(bucket):
+        return "restore path is unsafe"
+    if any(not SEGMENT_RE.fullmatch(part) for part in prefixes):
+        return "restore path is unsafe"
+    return None
+
+
+def destination_path(bucket, target, confirmed, restore_path, suffix):
+    """S3 destination without the source: remote prefix."""
+    if restore_path is not None:
+        error = restore_path_error(restore_path)
+        if error:
+            fail(error)
+        dest = restore_path
+    elif target == "overwrite":
+        dest = bucket
+    else:
+        dest = f"{bucket}-restore-{suffix}"
+    writes_source = dest.split("/", 1)[0] == bucket
+    if target == "overwrite":
+        if not confirmed:
+            fail("overwrite restore requires CONFIRM=true")
+    elif writes_source:
+        fail("restore path overwrites the source bucket; set restoreTarget overwrite and confirm true")
+    return dest
 
 
 def fill_config(template, values):
@@ -145,20 +191,17 @@ def build_plan(config_path):
         fail("BACKUP_MODE must be full, incremental, restore, or list")
 
     restore_from = os.getenv("RESTORE_TIMESTAMP", "").strip()
+    if restore_from and not TIMESTAMP_RE.fullmatch(restore_from):
+        fail("RESTORE_TIMESTAMP must be YYYYMMDD_HHMMSS")
     source = f"{archive}/{restore_from}" if restore_from else current
     target = env("RESTORE_TARGET", "new-bucket").lower()
-    if target == "overwrite":
-        if env("CONFIRM", "false").lower() != "true":
-            fail("overwrite restore requires CONFIRM=true")
-        command = ["rclone", "copy", source, f"source:{bucket}", "--config", config_path]
-        return performance(command), f"restore copy {source} -> source:{bucket}"
-
-    if target != "new-bucket":
+    if target not in ("new-bucket", "overwrite"):
         fail("RESTORE_TARGET must be new-bucket or overwrite")
-    suffix = restore_from or now
-    restored = f"{bucket}-restore-{suffix}"
-    command = ["rclone", "copy", source, f"source:{restored}", "--config", config_path]
-    return performance(command), f"restore copy {source} -> source:{restored}"
+    raw_path = os.getenv("RESTORE_PATH")
+    confirmed = env("CONFIRM", "false").lower() == "true"
+    dest = destination_path(bucket, target, confirmed, raw_path, restore_from or now)
+    command = ["rclone", "copy", source, f"source:{dest}", "--config", config_path]
+    return performance(command), f"restore copy {source} -> source:{dest}"
 
 
 def run(command):
@@ -179,7 +222,13 @@ def main():
     config_path = write_config()
     command, summary = build_plan(config_path)
     log(summary)
-    if command[1] == "copy" and command[3].startswith("source:") and "-restore-" in command[3]:
+    bucket = os.environ["S3_BUCKET"]
+    # A new bucket or prefix has to exist before copy. Leave the source bucket alone.
+    if (
+        command[1] == "copy"
+        and command[3].startswith("source:")
+        and command[3] != f"source:{bucket}"
+    ):
         subprocess.run(["rclone", "mkdir", command[3], "--config", config_path], check=False)
     run(command)
     log("completed")

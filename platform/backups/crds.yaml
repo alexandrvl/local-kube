@@ -115,15 +115,27 @@ spec:
                 from:
                   type: string
                   default: latest
-                  description: latest, or an archive timestamp YYYYMMDD_HHMMSS.
+                  pattern: '^(latest|[0-9]{8}_[0-9]{6})$'
+                  description: latest copies current/. A YYYYMMDD_HHMMSS timestamp copies that archive.
                 restoreTarget:
                   type: string
                   enum: [new-bucket, overwrite]
                   default: new-bucket
+                restorePath:
+                  type: string
+                  minLength: 1
+                  maxLength: 1024
+                  pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(/[A-Za-z0-9][A-Za-z0-9._-]{0,127})*$'
+                  description: >
+                    Optional S3 destination on the same endpoint. The first segment is the
+                    bucket and the rest is a prefix. When omitted, new-bucket uses
+                    <bucket>-restore-<timestamp> and overwrite uses the source bucket.
+                    A path whose bucket is the source bucket is rejected unless
+                    restoreTarget is overwrite and confirm is true.
                 confirm:
                   type: boolean
                   default: false
-                  description: Required when restoreTarget is overwrite.
+                  description: Required when restoreTarget is overwrite. Overwrite uses rclone copy, not sync.
             status:
               type: object
               properties:

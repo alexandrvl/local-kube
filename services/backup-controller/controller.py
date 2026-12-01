@@ -8,10 +8,15 @@ Vault; the job pods only receive them through the Vault agent injector.
 import hashlib
 import json
 import os
+import re
 import ssl
 import time
 import urllib.error
 import urllib.request
+
+TIMESTAMP_RE = re.compile(r"^\d{8}_\d{6}$")
+BUCKET_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 API = "https://kubernetes.default.svc"
 CA = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
@@ -237,6 +242,62 @@ def cronjob_for(team_obj, bucket):
     return desired
 
 
+def restore_path_error(path):
+    """Same rules as services/backup/main.py restore_path_error."""
+    if path is None:
+        return None
+    if not isinstance(path, str) or path.strip() == "" or path != path.strip():
+        return "restore path is empty"
+    if len(path) > 1024 or "\\" in path:
+        return "restore path is unsafe"
+    parts = path.split("/")
+    if any(part == "" or part in (".", "..") for part in parts):
+        return "restore path is unsafe"
+    bucket, prefixes = parts[0], parts[1:]
+    if len(bucket) > 63 or not BUCKET_RE.fullmatch(bucket):
+        return "restore path is unsafe"
+    if any(not SEGMENT_RE.fullmatch(part) for part in prefixes):
+        return "restore path is unsafe"
+    return None
+
+
+def rejection_reason(spec):
+    """Return a status message when a RestoreRequest must not start a Job."""
+    target = spec.get("restoreTarget") or "new-bucket"
+    confirm = bool(spec.get("confirm"))
+    source = spec.get("from") or "latest"
+    bucket = spec.get("bucket") or ""
+    if source != "latest" and not TIMESTAMP_RE.fullmatch(source):
+        return "from must be latest or YYYYMMDD_HHMMSS"
+    if target not in ("new-bucket", "overwrite"):
+        return "restoreTarget must be new-bucket or overwrite"
+    if "restorePath" in spec and spec.get("restorePath") is not None:
+        path = spec.get("restorePath")
+        error = restore_path_error(path)
+        if error:
+            return error
+        if path.split("/", 1)[0] == bucket and not (target == "overwrite" and confirm):
+            return "restorePath overwrites the source bucket; set restoreTarget overwrite and confirm true"
+    if target == "overwrite" and not confirm:
+        return "overwrite requires confirm: true"
+    return None
+
+
+def restore_env(spec):
+    source = spec.get("from") or "latest"
+    target = spec.get("restoreTarget") or "new-bucket"
+    extra = [
+        {"name": "RESTORE_TARGET", "value": target},
+        {"name": "CONFIRM", "value": "true" if spec.get("confirm") else "false"},
+    ]
+    if source and source != "latest":
+        extra.append({"name": "RESTORE_TIMESTAMP", "value": source})
+    restore_path = spec.get("restorePath")
+    if restore_path:
+        extra.append({"name": "RESTORE_PATH", "value": restore_path})
+    return extra
+
+
 def job_for(request):
     spec = request["spec"]
     team = spec["team"]
@@ -255,14 +316,7 @@ def job_for(request):
             break
     if bucket is None:
         raise RuntimeError(f"bucket {bucket_name} is not on TeamBackup {team}")
-    source = spec.get("from", "latest")
-    target = spec.get("restoreTarget", "new-bucket")
-    extra = [
-        {"name": "RESTORE_TARGET", "value": target},
-        {"name": "CONFIRM", "value": "true" if spec.get("confirm") else "false"},
-    ]
-    if source and source != "latest":
-        extra.append({"name": "RESTORE_TIMESTAMP", "value": source})
+    extra = restore_env(spec)
     name = f"restore-{request['metadata']['name']}"
     return {
         "apiVersion": "batch/v1",
@@ -320,13 +374,10 @@ def reconcile_restores():
         spec = request.get("spec") or {}
         name = request["metadata"]["name"]
         status = request.get("status") or {}
-        if spec.get("restoreTarget") == "overwrite" and not spec.get("confirm"):
-            if status.get("phase") != "Rejected":
-                patch_status(
-                    "restorerequests",
-                    name,
-                    {"phase": "Rejected", "message": "overwrite requires confirm: true"},
-                )
+        reason = rejection_reason(spec)
+        if reason:
+            if status.get("phase") != "Rejected" or status.get("message") != reason:
+                patch_status("restorerequests", name, {"phase": "Rejected", "message": reason})
             continue
         if status.get("jobName"):
             continue

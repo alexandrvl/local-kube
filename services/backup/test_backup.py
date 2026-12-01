@@ -22,6 +22,7 @@ class PlanTest(unittest.TestCase):
                 "CONFIRM": "false",
             }
         )
+        os.environ.pop("RESTORE_PATH", None)
 
     def tearDown(self):
         os.environ.clear()
@@ -67,6 +68,32 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(command[1], "copy")
         self.assertNotIn("sync", command)
         self.assertEqual(command[3], "source:warehouse")
+
+    def test_restore_path_replaces_default_bucket(self):
+        os.environ["BACKUP_MODE"] = "restore"
+        os.environ["RESTORE_PATH"] = "recovered/warehouse"
+        command, _ = self.plan()
+        self.assertEqual(command[1], "copy")
+        self.assertEqual(command[2], "dest:backups/analytics/warehouse/current")
+        self.assertEqual(command[3], "source:recovered/warehouse")
+
+    def test_restore_path_rejects_empty_traversal_and_source_bucket(self):
+        os.environ["BACKUP_MODE"] = "restore"
+        for unsafe in ("", "  ", "/tmp/out", "../other", "warehouse/../other", "warehouse", "warehouse/prefix"):
+            os.environ["RESTORE_PATH"] = unsafe
+            with self.assertRaises(SystemExit):
+                self.plan()
+        os.environ["RESTORE_TARGET"] = "overwrite"
+        os.environ["CONFIRM"] = "true"
+        os.environ["RESTORE_PATH"] = "warehouse/prefix"
+        command, _ = self.plan()
+        self.assertEqual(command[3], "source:warehouse/prefix")
+
+    def test_restore_timestamp_must_be_compact(self):
+        os.environ["BACKUP_MODE"] = "restore"
+        os.environ["RESTORE_TIMESTAMP"] = "archive/../other"
+        with self.assertRaises(SystemExit):
+            self.plan()
 
     def test_list_archive(self):
         os.environ["BACKUP_MODE"] = "list"
