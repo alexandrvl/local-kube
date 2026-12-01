@@ -4,6 +4,19 @@ metadata:
   name: vault-auth
   namespace: vault
 data:
+  backups.hcl: |
+    path "secret/data/teams/+/azure-blob" {
+      capabilities = ["read"]
+    }
+    path "secret/data/teams/+/s3/+" {
+      capabilities = ["read"]
+    }
+    path "secret/metadata/teams/+" {
+      capabilities = ["list"]
+    }
+    path "secret/metadata/teams/+/s3" {
+      capabilities = ["list"]
+    }
   team-a.hcl: |
     path "secret/data/teams/team-a/*" {
       capabilities = ["read"]

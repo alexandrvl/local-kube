@@ -259,6 +259,7 @@ spec:
         operator: NotIn
         values:
           - entra-jwks-syncer
+          - s3-backup
   egressDeny:
     - toEntities:
         - world

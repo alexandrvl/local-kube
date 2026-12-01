@@ -69,6 +69,13 @@ server:
       done
       vault status >/dev/null
       export VAULT_TOKEN="$(cat /vault/userconfig/vault-unseal/root-token)"
+      vault policy write backups /vault/userconfig/vault-auth/backups.hcl
+      vault write auth/kubernetes/role/backups \
+        bound_service_account_names=backup-job \
+        bound_service_account_namespaces=backups \
+        audience="https://kubernetes.default.svc.cluster.local" \
+        policies=backups \
+        ttl=1h
       vault policy write team-a /vault/userconfig/vault-auth/team-a.hcl
       vault policy write team-b /vault/userconfig/vault-auth/team-b.hcl
       vault write auth/kubernetes/role/team-a \

@@ -1,0 +1,135 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: teambackups.backup.lab.test
+spec:
+  group: backup.lab.test
+  scope: Namespaced
+  names:
+    kind: TeamBackup
+    listKind: TeamBackupList
+    plural: teambackups
+    singular: teambackup
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [schedule, s3Endpoint, azure, buckets]
+              properties:
+                schedule:
+                  type: string
+                mode:
+                  type: string
+                  enum: [full, incremental]
+                  default: incremental
+                s3Endpoint:
+                  type: string
+                s3Region:
+                  type: string
+                  default: us-east-1
+                azure:
+                  type: object
+                  required: [vaultPath]
+                  properties:
+                    vaultPath:
+                      type: string
+                      description: KV v2 data path, for example secret/data/teams/analytics/azure-blob.
+                buckets:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: object
+                    required: [name, s3VaultPath]
+                    properties:
+                      name:
+                        type: string
+                        pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                      s3VaultPath:
+                        type: string
+                        description: KV v2 data path with access_key and secret_key.
+                resources:
+                  type: object
+                  properties:
+                    requests:
+                      type: object
+                      properties:
+                        cpu:
+                          type: string
+                        memory:
+                          type: string
+                    limits:
+                      type: object
+                      properties:
+                        cpu:
+                          type: string
+                        memory:
+                          type: string
+            status:
+              type: object
+              properties:
+                cronJobs:
+                  type: array
+                  items:
+                    type: string
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: restorerequests.backup.lab.test
+spec:
+  group: backup.lab.test
+  scope: Namespaced
+  names:
+    kind: RestoreRequest
+    listKind: RestoreRequestList
+    plural: restorerequests
+    singular: restorerequest
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [team, bucket]
+              properties:
+                team:
+                  type: string
+                bucket:
+                  type: string
+                from:
+                  type: string
+                  default: latest
+                  description: latest, or an archive timestamp YYYYMMDD_HHMMSS.
+                restoreTarget:
+                  type: string
+                  enum: [new-bucket, overwrite]
+                  default: new-bucket
+                confirm:
+                  type: boolean
+                  default: false
+                  description: Required when restoreTarget is overwrite.
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+                jobName:
+                  type: string
+                message:
+                  type: string

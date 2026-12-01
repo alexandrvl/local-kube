@@ -1,0 +1,102 @@
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-same-namespace
+  namespace: backups
+spec:
+  endpointSelector: {}
+  ingress:
+    - fromEndpoints:
+        - {}
+  egress:
+    - toEndpoints:
+        - {}
+---
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: backups-to-vault
+spec:
+  description: Backup pods and the Vault agent init container may read Vault.
+  endpointSelector:
+    matchLabels:
+      k8s:io.kubernetes.pod.namespace: backups
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: vault
+      toPorts:
+        - ports:
+            - port: "8200"
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: vault-from-backups
+spec:
+  description: Vault accepts the backups namespace on 8200.
+  endpointSelector:
+    matchLabels:
+      k8s:io.kubernetes.pod.namespace: vault
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: backups
+      toPorts:
+        - ports:
+            - port: "8200"
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: backups-to-seaweed-s3
+spec:
+  description: Backup jobs may read and write Seaweed S3.
+  endpointSelector:
+    matchLabels:
+      k8s:io.kubernetes.pod.namespace: backups
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: seaweedfs
+      toPorts:
+        - ports:
+            - port: "8333"
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: seaweed-s3-from-backups
+spec:
+  description: Seaweed S3 accepts backup jobs.
+  endpointSelector:
+    matchLabels:
+      k8s:io.kubernetes.pod.namespace: seaweedfs
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: backups
+      toPorts:
+        - ports:
+            - port: "8333"
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: s3-backup-azure
+spec:
+  description: Backup jobs may open Azure Blob HTTPS. pods-no-world-https does not select app.kubernetes.io/name=s3-backup.
+  endpointSelector:
+    matchLabels:
+      k8s:app.kubernetes.io/name: s3-backup
+  egress:
+    - toEntities:
+        - world
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
